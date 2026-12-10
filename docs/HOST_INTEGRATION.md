@@ -23,6 +23,8 @@ holds no I/O. This is the human-facing companion to `examples/host_min.py`.
 | Token/cost accounting | **host** (NOT here — the result is opaque to the kernel) |
 | The single-consumer lane's loop: one leader, one job at a time, heartbeat, per-job deadline that gives the lane up | **kernel** (`LeaderLane`) |
 | What a job IS, how long it may take, what a timeout must undo, where the queue/lock/beat live | **host** (callbacks + the three lane ports) |
+| The loop-liveness notebook: record each background loop's last good tick and classify it `ok`/`failing`/`silent`/`died`/`insufficient` (`BEATS.tick(...)` / `.reporter(...)`, read via `.snapshot()`) | **kernel** (`LoopBeats`) |
+| Which loops exist, their intervals, and exposing the states on a health endpoint / incident monitor | **host** |
 
 ---
 

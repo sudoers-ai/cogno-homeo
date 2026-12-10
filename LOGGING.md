@@ -11,6 +11,7 @@ contexto de tenant). Regras:
    via contextvars + Filter no root logger (carimbado em todo LogRecord).
 3. Níveis:
    - **ERROR**  → nunca aqui; erro fatal vira exceção e propaga (host loga ERROR).
+                  Exceção documentada: `cogno_homeo.loop_beats` (ver abaixo).
    - **WARNING**→ condição recuperada/tratada (fallback, parse coercion, verify falho).
    - **INFO**   → marco caro e raro; NÃO happy-path por request.
    - **DEBUG**  → trace de fidelidade total (prompt/raw/scores). DEV-ONLY,
@@ -27,9 +28,30 @@ reportado pelo seam estruturado **`MetricsSink`** — não pelo `logging`. O hos
 pluga seu backend (Loki/Datadog/Prometheus) no `MetricsSink` e recebe esses
 eventos como métricas. O `logging` aqui é **só DEBUG humano** (rastrear uma
 tentativa individual durante desenvolvimento); não há WARNING/INFO duplicando o
-que o `MetricsSink` já entrega.
+que o `MetricsSink` já entrega. (A exceção é `cogno_homeo.loop_beats`, abaixo, que
+escreve WARNING/ERROR porque é a sua única saída — não tem um seam equivalente.)
 
 O `LeaderLane` (`cogno_homeo.lane`) segue a mesma regra: o que é operacional — um
 job que levantou, um prazo que passou, uma batida que falhou — chega ao host pelos
 callbacks `on_error` / `on_timeout` / `on_beat_error`, e é o host que decide o
 nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG.
+
+## Exceção: `cogno_homeo.loop_beats`
+
+O notebook `LoopBeats` (`cogno_homeo.loop_beats`) é a única parte desta lib que
+escreve **WARNING/ERROR** diretamente. Ele não tem um seam estruturado equivalente
+ao `MetricsSink`: o seu único produto, além do estado que o host lê por
+`snapshot()`/`states()`, é essa linha de log. Pelo método `LoopBeats.tick(...)`:
+
+- **evento:** `event=loop_tick_failed` — um tick de um loop levantou;
+- **campos:** `loop=<nome saneado>`, `consecutive=<n>`, `threshold=3`,
+  `error=<tipo da exceção>`;
+- **nível:** WARNING, e **ERROR a partir da 3.ª falha seguida** (`consecutive >= 3`);
+- **privacidade:** só o **tipo** do erro, **nunca a mensagem** — um erro de driver
+  pode trazer tenant, documento ou valores de SQL, e esta linha é lida por vizinhos
+  do endpoint de saúde e por alertas. Uma cancelação não é um `Exception`: passa sem
+  ser registada.
+
+O logger é `cogno_homeo.loop_beats` (de `logging.getLogger(__name__)`): o host
+configura o nível e o handler por esse nome, e filtros de alerta que leiam o nome
+do logger devem apontar para ele.

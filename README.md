@@ -27,6 +27,7 @@ The specialized edge depends on the generic kernel — never the other way aroun
 | `MetricsSink` (Protocol) | reliability telemetry seam — one `AttemptRecord` per attempt. Host plugs Prometheus/logs; default discards. |
 | `resilient_call(...)` | the signature-agnostic executor that composes the three over an ordered candidate list. |
 | `LeaderLane` | a single-consumer lane: ONE leader in the deployment drains a shared queue, one job at a time, each under a deadline that gives the lane up when it passes. Lock, queue and heartbeat behind the `LeadershipLock` / `JobQueue` / `Heartbeat` ports. |
+| `LoopBeats` / `BEATS` | a process-local notebook for the liveness of background loops: records when each last worked and classifies it as `ok` / `failing` / `silent` / `died` / `insufficient`. Injected clock, zero I/O; a missing measurement is `insufficient`, never a false `ok`. |
 
 ## `resilient_call` — one executor, any signature
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — a liveness notebook for background loops moves here from the reference host (2026-12-10)
+
+### Added
+
+- **`cogno_homeo.loop_beats`** — `LoopBeats`: a process-local notebook that records when each
+  background loop last finished a tick well and classifies it, over a closed alphabet, as `ok`,
+  `failing` (three raised ticks in a row), `silent` (no good tick for three of the loop's own
+  intervals, never under a floor), `died` (the task ended on its own) or `insufficient` (no data
+  yet — never called `ok`, never called bad). The fact a naive health check cannot state. Pure
+  code, zero I/O, with an injected clock (monotonic by default), so a missing measurement is
+  `insufficient`, never a false `ok`.
+- `BEATS` — the process's singleton notebook — plus the `tick()` context-manager and `reporter()`
+  callback seams a loop reports through, `snapshot()`/`states()` for a health endpoint, and the
+  state constants (`OK`, `FAILING`, `SILENT`, `DIED`, `INSUFFICIENT`, `BAD`, `STATES`) and
+  thresholds (`FAILURES_BEFORE_FAILING`, `SILENT_FACTOR`, `SILENT_FLOOR_S`).
+- Moved, not rewritten: the loop-liveness notebook of the reference host, with the host specifics
+  taken out (which loops exist, the health endpoint's wiring) and the behaviour unchanged.
+
 ## 0.1.2 — 2026-11-06 — release to PyPI of the changes below
 
 Publishes every «Unreleased» entry below, merged since 0.1.1. No change of its own.

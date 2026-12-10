@@ -11,6 +11,11 @@ cogno-vox (audio) build their fallback chains on the same kernel.
 whose ONE leader drains a shared queue, one job at a time, each under a deadline
 that gives the lane up when it passes — behind ports for the leadership lock, the
 queue and the heartbeat, whose durable adapters are the host's.
+
+``cogno_homeo.loop_beats`` watches background loops instead of running them: a
+process-local notebook (``BEATS``) that records when each loop last worked and
+tells `ok` from `failing`, `silent`, `died` or `insufficient` — the fact a naive
+health check cannot state.
 """
 
 from importlib.metadata import PackageNotFoundError
@@ -38,6 +43,7 @@ from cogno_homeo.lane import (
     LeadershipLock,
     Lease,
 )
+from cogno_homeo.loop_beats import BEATS, LoopBeats
 from cogno_homeo.metrics import AttemptRecord, MetricsSink, NullMetricsSink
 from cogno_homeo.retry import RetryPolicy
 
@@ -59,4 +65,6 @@ __all__ = [
     "Heartbeat",
     "Lease",
     "InMemoryLaneQueue",
+    "LoopBeats",
+    "BEATS",
 ]

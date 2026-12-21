@@ -1,5 +1,7 @@
 # cogno-homeo
 
+> 📖 *The story behind it* (in Portuguese): A História do Bit — [Chapter 11 · the intelligent cell](https://medium.com/@aquino.vale/cap%C3%ADtulo-11-a-c%C3%A9lula-inteligente-quando-as-m%C3%A1quinas-aprenderam-a-evoluir-7c64a1560619): how a cell manages its own resources. Full playlist: [A História do Bit](https://www.youtube.com/playlist?list=PLN6BLxkzCZuM).
+
 **Autonomic resilience kernel for the [Cogno](https://github.com/sudoers-ai/cogno-anima) cognitive pipeline** — circuit breaker, retry/backoff, and a metrics seam behind a signature-agnostic fallback executor.
 
 Named for *homeostasis* — the body's self-regulation that keeps it stable under stress. Where [`cogno-anima`](https://github.com/sudoers-ai/cogno-anima) is the *mind* and [`cogno-synapse`](https://github.com/sudoers-ai/cogno-synapse) is the *nerve* that carries the signal to the models, `cogno-homeo` is the **autonomic layer** that keeps those calls alive when providers fail.

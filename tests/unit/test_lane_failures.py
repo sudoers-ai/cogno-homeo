@@ -1201,6 +1201,57 @@ def test_a_stop_during_an_overrun_whose_lock_is_NOT_given_back_is_still_a_stop()
     run_virtual(main())
 
 
+@pytest.mark.parametrize("ending", ["a stop", "a port", "a hook"])
+def test_a_release_that_FAILS_on_the_way_out_does_not_change_how_the_run_ended(ending):
+    async def main():
+        def breaks(step):
+            return step == "release" or step == "peek" and ending == "a port"
+
+        q = Store(breaks=breaks)
+        await q.push(name="j")
+        told = Told(q)
+
+        def on_result(job, result):
+            told.on_result(job, result)
+            if ending == "a hook":
+                raise LookupError("the hook's own")
+
+        lane = _lane(q, told, on_result=on_result, max_failures=1)
+        task = asyncio.ensure_future(lane.run())
+        await asyncio.sleep(1.0)
+        if ending == "a stop":
+            assert ("release", None) not in q.log, "the control: it is on the way out"
+            await _stopped(task)
+        elif ending == "a port":
+            assert str(task.exception()) == f"peek: {QUOTED}", "the release took its place"
+        else:
+            assert isinstance(task.exception(), LookupError), "the release took its place"
+        assert q.log[-1] == ("release", None), "the control: it was asked, and it failed"
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("error", [LookupError, asyncio.CancelledError])
+def test_the_lock_goes_whatever_the_LAST_hook_raises(error):
+    """The stop finds a job whose row is being removed: its hook is told on the way out."""
+    async def main():
+        q = Store(slow={"remove": 1.0})
+        await q.push(name="j")
+        heard = []
+
+        def on_result(job, _result):
+            heard.append(job["name"])
+            raise error
+
+        task = asyncio.ensure_future(_lane(q, Told(q), on_result=on_result).run())
+        await asyncio.sleep(0.5)
+        assert ("remove", 1) in q.log and heard == [] and q.held
+        await _stopped(task)
+        assert heard == ["j"] and q._lease.holder is None, "a lane that ended still leads"
+
+    run_virtual(main())
+
+
 @pytest.mark.parametrize("hides", ["an error", "an answer"])
 @pytest.mark.parametrize("where", [*PORTS, "housekeeping", "on_timeout"])
 def test_a_stop_that_the_host_code_HIDES_is_still_a_stop(where, hides):

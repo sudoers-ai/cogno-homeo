@@ -488,8 +488,9 @@ class LeaderLane:
                     await _ended(self.lock.release)      # should it fail, there is the next `lead`
                     self.released = True
         finally:
-            # Ending already: neither a hook nor a store that fails changes how it ends.
-            with contextlib.suppress(Exception):
+            # Ending already: neither a hook nor a store that fails changes how it ends. The hook
+            # is synchronous, so a cancellation out of it is its own, and the lock still goes.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 self._report()
             await _ended(self.lock.release)
 

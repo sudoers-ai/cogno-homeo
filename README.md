@@ -24,7 +24,7 @@ The specialized edge depends on the generic kernel — never the other way aroun
 
 | Piece | What it does |
 | --- | --- |
-| `CircuitBreaker` | per-key state machine (`closed → open → half-open`); stops hammering a dead provider. State behind the `StateStore` port. |
+| `CircuitBreaker` | per-key state machine (`closed → open → half-open`); stops hammering a dead provider, and probes it with ONE trial call at a time once the cooldown passed. `is_open` only reads; `admit` lets a call through. State behind the `StateStore` port. |
 | `RetryPolicy` | full-jitter exponential backoff (pure math; the sleep happens in the executor). |
 | `MetricsSink` (Protocol) | reliability telemetry seam — one `AttemptRecord` per attempt. Host plugs Prometheus/logs; default discards. |
 | `resilient_call(...)` | the signature-agnostic executor that composes the three over an ordered candidate list. |
@@ -81,11 +81,15 @@ await lane.run()                                         # drains only while it 
 
 The four guarantees: **one leader** (only the lock's holder drains; a process that dies drops
 its lock and the next one continues from the queue); **one job at a time, oldest first**,
-removed once it ran; **a visible heartbeat** naming the leader and the running job, so a leader
+removed once it was tried and before the host is told, so a hook may push it again — and a job that
+ends cancelled is that job's failure, not the lane's; **a visible heartbeat** naming the leader and the running job, so a leader
 that hung without dying shows as a stale beat over waiting jobs (`cogno_homeo.lane.stalled`);
 and **a deadline per job that gives the lane UP** — the overrun job is cancelled without being
-awaited, the host undoes, the lock is released and this lane waits before asking again, so a
-hung leader cannot keep the lane. The durable adapter (a table, a session advisory lock, a beat
+awaited, its row removed, the host undoes, the lock is released and this lane waits before asking
+again, so a hung leader cannot keep the lane. When something the lane depends on fails, the row
+stays: the lane tries again after `lead_retry_s` or `run()` ends with the error, and no job is lost
+to an outage. Only a row that `parse` cannot read five times in a row is dropped, logged and
+reported. The durable adapter (a table, a session advisory lock, a beat
 row) is the host's, like the breaker's shared `StateStore`; `InMemoryLaneQueue` + `Lease` are
 the in-process double. See [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md) §6.
 

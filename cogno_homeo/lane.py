@@ -289,7 +289,9 @@ class LeaderLane:
     lock, one beat row), and :class:`InMemoryLaneQueue` is.
 
     * ``work(job)`` does ONE job; ``deadline(job)`` says how many seconds it may take,
-      asked before it starts (the host knows what a job weighs; the kernel does not).
+      asked before it starts (the host knows what a job weighs; the kernel does not):
+      a finite number, zero or more, of any numeric type. Any other answer (``None``, NaN,
+      infinity, text) is a ``deadline`` that failed, as if it had raised.
       ``work`` is cancelled when it overruns, and when the lane is stopped.
     * ``parse(row)`` turns a queue row into the host's own job (the row itself by
       default) — every other callback receives that job.
@@ -533,7 +535,7 @@ class LeaderLane:
         return await self._not_started("parse", row_id, row, broken, strikes)
 
     async def _try(self, row_id: Any, job: Any, strikes: Optional[_Strikes]) -> bool:
-        asked = _spawn(_calling(self._deadline, job))
+        asked = _spawn(self._seconds_for(job))
         try:
             await asyncio.wait({asked})
         except asyncio.CancelledError:
@@ -560,6 +562,17 @@ class LeaderLane:
             beat.cancel()
         await self._settle(_Tried(row_id, partial(self._tell, job, work)))
         return True
+
+    async def _seconds_for(self, job: Any) -> float:
+        """The job's deadline, as the event loop takes it. An answer that is not a number of
+        seconds fails the QUESTION, before there is a job to lose to it."""
+        answer = await self._deadline(job)
+        if isinstance(answer, (bool, str, bytes, bytearray)):    # `float` would make a number of it
+            raise TypeError(f"a deadline is a number of seconds, not a {type(answer).__name__}")
+        seconds = float(answer)
+        if not 0 <= seconds < math.inf:                          # NaN is not in there either
+            raise ValueError("a deadline is a finite number of seconds, zero or more")
+        return seconds
 
     async def _not_started(
         self, step: str, row_id: Any, subject: Any, exc: BaseException,

@@ -18,6 +18,9 @@ import asyncio
 import gc
 import itertools
 import logging
+from datetime import timedelta
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
 from virtual_time import run_virtual
@@ -1327,6 +1330,60 @@ def test_a_label_or_a_beat_hook_that_RAISES_costs_the_job_nothing_and_logs_nothi
 
 
 # ── the numbers ──────────────────────────────────────────────────────────────────────
+
+
+class Weight:
+    """A number of the host's own."""
+
+    def __float__(self):
+        return 2.0
+
+
+@pytest.mark.parametrize("answer", [Decimal("2"), Fraction(4, 2), 2, Weight()],
+                         ids=["Decimal", "Fraction", "int", "__float__"])
+def test_a_deadline_of_ANY_number_type_is_that_many_seconds(answer):
+    async def main():
+        for work, heard in ((_finish, ("result", "j", "done", [])), (_forever, ("timeout", "j", 2.0, []))):
+            q = Store()
+            await q.push(name="j")
+            told, started = Told(q), now()
+            assert await _lane(q, told, work=work, deadline=_seconds(answer)).drain_one()
+            assert told.heard == [heard] and now() - started == (2.0 if work is _forever else 0.0)
+        assert type(told.heard[0][2]) is float, "the hook was given something else"
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("answer", [
+    None, "2", b"2", "soon", object(), timedelta(seconds=2), True, False, float("nan"), float("inf"),
+    float("-inf"), -1, -0.001, Decimal("NaN"), Decimal("sNaN"), Decimal("-1"), 10 ** 400,
+], ids=["None", "text", "bytes", "words", "object", "timedelta", "True", "False", "nan", "inf", "-inf",
+        "-1", "-0.001", "Decimal nan", "Decimal snan", "Decimal -1", "too large"])
+def test_a_deadline_that_is_NOT_a_number_of_seconds_is_a_failed_question(answer):
+    """The job is not started on it, and its row stays: nobody would be told that it went."""
+    async def main():
+        q = Store()
+        await q.push(name="j")
+        told, ran = Told(q), []
+
+        async def work(job):
+            ran.append(job["name"])
+
+        lane = _lane(q, told, work=work, deadline=_seconds(answer))
+        assert await q.lead()
+        drain = asyncio.ensure_future(lane.drain_one())
+        await asyncio.wait({drain}, timeout=60.0)
+        assert drain.done() and isinstance(drain.exception(), (ValueError, TypeError, OverflowError))
+        assert "soon" not in str(drain.exception()), "the answer was quoted"
+        assert ran == [] and told.heard == [] and q.names == ["j"] and lane.current is None
+
+        task = asyncio.ensure_future(lane.run(lead_retry_s=30.0))
+        await asyncio.sleep(100.0)
+        assert ran == [] and q.names == ["j"] and q._lease.holder is None
+        if not task.done():
+            await _stopped(task)
+
+    run_virtual(main())
 
 
 def test_the_defaults_and_the_numbers_that_make_no_sense():

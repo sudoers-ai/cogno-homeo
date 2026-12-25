@@ -308,7 +308,9 @@ must check that connection is alive before answering `True`), and a one-row beat
 `InMemoryLaneQueue` (over a shared `Lease` and a shared `rows` list, handles compete like
 processes) is the in-process double, with `unique=` as the UNIQUE key.
 
-The **deadline's value** is the host's too: the kernel cannot know what a job weighs. Keep it
-under whatever sweep declares a job's work abandoned, or the sweep will end a job that is still
-running.
+The **deadline's value** is the host's too: the kernel cannot know what a job weighs. It is a finite
+number of seconds, zero or more, of any numeric type (a `Decimal` out of a database will do); there is
+no job without one, so `None`, NaN, an infinity, a negative number, a bool or text is a `deadline` that
+failed, and the job is not started on it. Keep it under whatever sweep declares a job's work
+abandoned, or the sweep will end a job that is still running.
 

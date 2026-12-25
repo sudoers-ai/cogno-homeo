@@ -70,6 +70,17 @@ for everyone (noisy-neighbor). For finer control you can run two checks — a
 global breaker for infra outages and a per-credential one for auth/quota — and
 route `record_failure` by the error class.
 
+**Half-open is one trial at a time.** Once `cooldown_s` passed, the next caller is let through as
+the trial and every other one is refused until it reports: a success closes the breaker, a failure
+reopens it for a whole new cooldown. A trial that never reports — its caller was cancelled, or
+timed out around the call — is given up after `trial_timeout_s` (`cooldown_s` by default), and the
+next caller becomes the trial. Set `trial_timeout_s` above the longest one call may take, or a slow
+trial is overtaken by a second one.
+
+`is_open(key)` is therefore the **gate**, not a query: on a key past its cooldown its `False` hands
+the trial to whoever asked, who is expected to call `record_success` or `record_failure`
+(`resilient_call` does all of it). A status page reads `breaker.store.get(key).status` instead.
+
 ---
 
 ## 4. Distributed breaker state (`StateStore`)
@@ -88,7 +99,10 @@ CircuitBreaker(store=RedisStateStore(redis_client))
 ```
 
 `BreakerState` is a small dataclass (`status`, `failures`, `opened_at`) — trivial
-to (de)serialize.
+to (de)serialize. `opened_at` is when the key opened or, in half-open, when the trial in flight
+was let through, by the breaker's `now`: over a store shared by several machines inject a clock
+they share (`now=time.time`), because the default monotonic one means nothing outside its own.
+The port has no test-and-set, so two workers that ask in the same instant may each get a trial.
 
 ---
 

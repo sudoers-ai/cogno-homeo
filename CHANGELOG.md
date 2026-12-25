@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — a broken row or a cancelled job no longer stops the lane
+## Unreleased — a broken row or a cancelled job no longer stops the lane, and half-open is one trial
 
 ### Fixed
 
@@ -15,9 +15,17 @@
   It now reaches `on_error` as a `CancelledError`, and only a cancellation of the lane itself ends
   the lane. One that arrives while a job's `deadline` is being asked leaves the untried row in the
   queue. To tell the two apart, `deadline` now runs in a task of its own, as `work` already did.
+- **`CircuitBreaker`: half-open lets exactly one trial through.** Every caller used to pass. The
+  others are now refused until the trial reports; a success closes, a failure reopens for a whole
+  new cooldown. `is_open` is the gate that hands the trial out: to look without taking it, read
+  `store.get(key).status`.
 
 ### Added
 
+- `CircuitBreaker(trial_timeout_s=...)`, `cooldown_s` by default: how long a trial that never
+  reports (cancelled, timed out) keeps the others out before the next caller takes its place.
+  `BreakerState` keeps its three fields, so a store written for it works unchanged; in half-open
+  `opened_at` is when the trial started.
 - `JobNotStarted`, exported at the top level.
 
 ## Unreleased — a liveness notebook for background loops moves here from the reference host (2026-12-10)

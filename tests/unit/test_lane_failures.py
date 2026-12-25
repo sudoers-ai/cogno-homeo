@@ -7,7 +7,8 @@ tests own (``virtual_time``), so every schedule is exact:
   row — or, for a port, ends :meth:`run`;
 * the row leaves the queue BEFORE any hook hears of the job, and before an overrun job's lock is
   released;
-* a stop cancels the running job and waits for it, up to ``grace_s``;
+* a stop cancels the running job and waits for it, up to ``grace_s``, and nothing that fails on
+  the way out takes its place: no job starts after it;
 * a task the lane left behind fails in silence: asyncio logs nothing of its text.
 """
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import itertools
 import logging
 
 import pytest
@@ -968,6 +970,283 @@ def test_a_stop_at_ANY_moment_loses_at_most_the_job_it_cut():
             break
     assert seen[-1][0] and len(seen) > 60, "the control: every moment of the queue was tried"
     assert any(lost for _, lost in seen), "the control: some stop did cut a job"
+
+
+# ── a stop wins over whatever fails on the way out ───────────────────────────────────
+
+
+def test_a_stop_during_an_overrun_whose_lock_is_NOT_given_back_is_still_a_stop():
+    """The job overran, the lane is told to stop while the row is being removed, and the release
+    raises: that error must not take the place of the stop, or the next job starts."""
+    async def main():
+        failing = {"left": 1}
+
+        def breaks(step):
+            if step == "release" and failing["left"]:
+                failing["left"] -= 1
+                return True
+            return False
+
+        q = Store(slow={"remove": 1.0}, breaks=breaks)
+        await q.push(name="stuck")
+        await q.push(name="next")
+        told, ran = Told(q), []
+
+        async def work(job):
+            ran.append(job["name"])
+            await asyncio.Event().wait()
+
+        task = asyncio.ensure_future(
+            _lane(q, told, work=work, deadline=_seconds(2.0)).run(lead_retry_s=30.0))
+        await asyncio.sleep(2.5)
+        assert ("remove", 1) in q.log and q.held, "the control: the overrun is being cleared"
+        task.cancel()
+        await asyncio.sleep(100.0)
+        assert ran == ["stuck"], "a job started after the stop"
+        assert task.cancelled() and now() == 102.5
+        assert failing["left"] == 0, "the control: the release did fail"
+        assert told.heard == [("timeout", "stuck", 2.0, ["stuck", "next"])]
+        assert q.names == ["next"] and q._lease.holder is None
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("hides", ["an error", "an answer"])
+@pytest.mark.parametrize("where", [*PORTS, "housekeeping", "on_timeout"])
+def test_a_stop_that_the_host_code_HIDES_is_still_a_stop(where, hides):
+    """What the lane was waiting for meets the cancellation with an error of its own, or as if
+    nothing had happened — ``asyncio.wait_for`` can do the second before Python 3.12."""
+    async def main():
+        reached = asyncio.Event()
+
+        async def hide(step):
+            if step != where or reached.is_set():
+                return
+            try:
+                await asyncio.sleep(0)
+                reached.set()
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                if hides == "an error":
+                    raise ConnectionError(QUOTED) from None
+
+        class Hiding(Store):
+            async def _call(self, step, what=None):
+                await super()._call(step, what)
+                await hide(step)
+
+        q = Hiding()
+        for name in ("stuck", "next"):
+            await q.push(name=name)
+        ran = []
+
+        async def work(job):
+            ran.append((job["name"], stopped_at))
+            await asyncio.Event().wait()
+
+        async def on_timeout(_job, _deadline_s):
+            await hide("on_timeout")
+
+        async def housekeeping():
+            await hide("housekeeping")
+
+        stopped_at = None
+        lane = _lane(q, Told(q), work=work, deadline=_seconds(2.0), on_timeout=on_timeout,
+                     housekeeping=housekeeping, on_beat_error=lambda _exc: None)
+        task = asyncio.ensure_future(lane.run(lead_retry_s=1.0, housekeeping_s=0.0))
+        await reached.wait()
+        stopped_at = now()
+        task.cancel()
+        await asyncio.sleep(100.0)
+        assert task.cancelled(), "the stop was lost"
+        assert [job for job, after in ran if after is not None] == [], "a job started after it"
+        assert q._lease.holder is None
+        q.log.clear()
+        await asyncio.sleep(100.0)
+        assert q.log == [], "something of the lane is still running"
+
+    run_virtual(main())
+
+
+def test_a_hook_that_RAISES_does_not_take_the_place_of_a_stop():
+    async def main():
+        for by_hand in (False, True):
+            for hook in ("on_timeout", "on_result"):
+                q = Store(slow={"remove": 1.0})
+                await q.push(name="j")
+                told = Told(q)
+
+                async def on_timeout(job, deadline_s):
+                    await told.on_timeout(job, deadline_s)
+                    raise LookupError("the hook's own")
+
+                def on_result(job, result):
+                    told.on_result(job, result)
+                    raise LookupError("the hook's own")
+
+                lane = _lane(q, told, deadline=_seconds(2.0), on_timeout=on_timeout,
+                             on_result=on_result, work=_forever if hook == "on_timeout" else _finish)
+                assert await q.lead()
+                started = now()
+                task = asyncio.ensure_future(lane.drain_one() if by_hand else lane.run())
+                await asyncio.sleep(2.5 if hook == "on_timeout" else 0.5)
+                assert ("remove", 1) in q.log and told.heard == [], "the control: it is being removed"
+                await _stopped(task)
+                assert [h[0] for h in told.heard] == [hook.removeprefix("on_")], "told once"
+                assert now() - started < 4.0
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("where", [*PORTS, "housekeeping", "on_timeout"])
+def test_a_call_that_ends_CANCELLED_by_itself_does_not_pass_for_a_stop(where):
+    """Nobody stopped the lane. Ending as cancelled would tell a supervisor that somebody did."""
+    async def main():
+        def cancelled(step):
+            if step == where:
+                raise asyncio.CancelledError
+            return False
+
+        async def housekeeping():
+            cancelled("housekeeping")
+
+        q = Store(breaks=cancelled)
+        await q.push(name="j")
+        told, beats = Told(q), []
+
+        async def on_timeout(job, deadline_s):
+            await told.on_timeout(job, deadline_s)
+            cancelled("on_timeout")
+
+        lane = _lane(q, told, work=_forever if where == "on_timeout" else _finish, max_failures=2,
+                     deadline=_seconds(2.0), on_timeout=on_timeout, housekeeping=housekeeping,
+                     on_beat_error=lambda exc: beats.append(type(exc)))
+        task = asyncio.ensure_future(lane.run(lead_retry_s=30.0, housekeeping_s=0.0))
+        await asyncio.sleep(100.0)
+        if where in ("beat", "release"):             # the first is told, the second is asked later
+            assert not task.done() and q.names == []
+            assert where == "release" or set(beats) == {asyncio.CancelledError}
+            await _stopped(task)
+            return
+        assert task.done() and not task.cancelled(), "it ended as if it had been stopped"
+        assert isinstance(task.exception(), RuntimeError)
+        assert isinstance(task.exception().__cause__, asyncio.CancelledError)
+        retried = [("retry", where, 0.0)] if where in PORTS else []
+        assert told.of("retry") == retried and q._lease.holder is None
+
+    run_virtual(main())
+
+
+#: What the generator crosses. ``JOB`` is how the job that overruns takes its cancellation.
+JOB = ("obeys", "unwinds", "deaf", "raises")
+RELEASE = ("works", "fails once", "fails", "hides the stop")
+REMOVE = ("works", "takes a while", "fails", "hides the stop")
+ON_TIMEOUT = ("returns", "takes a while", "raises")
+SECOND = (None, 1, 4)
+
+
+async def _stop_at(turn, job_way, release, remove, on_timeout_way, second):
+    """One schedule: a job that overruns, one that ends and one that waits, stopped as the loop's
+    turn number ``turn`` starts and, with ``second``, again that many turns later. Returns ``None``
+    when it was over by then, else whether the lane ended as stopped and the jobs that began after."""
+    loop = asyncio.get_running_loop()
+    ways = {"release": release, "remove": remove}
+    calls = dict.fromkeys(ways, 0)
+
+    class Failing(Store):
+        async def _call(self, step, what=None):
+            way = ways.get(step, "works")
+            self.log.append((step, what))
+            if step in calls:
+                calls[step] += 1
+            try:
+                await asyncio.sleep(1.0 if way == "takes a while" else 0.001)
+            except asyncio.CancelledError:
+                if way == "hides the stop":
+                    raise ConnectionError(QUOTED) from None
+                raise
+            if way == "fails" or way == "fails once" and calls[step] == 1:
+                raise ConnectionError(QUOTED)
+
+    q = Failing()
+    for name in ("stuck", "ends", "last"):
+        await q.push(name=name)
+    told, began = Told(q), []
+
+    async def work(job):
+        began.append((loop.turn, job["name"]))
+        if job["name"] != "stuck":
+            return await asyncio.sleep(0.001)
+        try:
+            await asyncio.sleep(1000.0)
+        except asyncio.CancelledError:
+            if job_way == "raises":
+                raise RuntimeError(QUOTED) from None
+            if job_way == "deaf":
+                await asyncio.sleep(3.0)
+                return
+            if job_way == "unwinds":
+                await asyncio.sleep(0.5)
+            raise
+
+    async def on_timeout(job, deadline_s):
+        if on_timeout_way == "takes a while":
+            await asyncio.sleep(0.5)
+        await told.on_timeout(job, deadline_s)
+        if on_timeout_way == "raises":
+            raise LookupError("the hook's own")
+
+    lane = _lane(q, told, work=work, deadline=_seconds(0.01), on_timeout=on_timeout, grace_s=0.1)
+    task = asyncio.ensure_future(lane.run(poll_s=0.002, lead_retry_s=0.003))
+    draining, over = [], asyncio.Event()             # `over`: stopped, or ended before that
+
+    def stop():
+        if task.cancel():                            # False: it had ended by itself
+            draining.extend(q.names)
+        over.set()
+
+    loop.at_turn(turn, stop)
+    if second is not None:
+        loop.at_turn(turn + second, task.cancel)
+    task.add_done_callback(lambda _task: over.set())
+    await over.wait()
+    if not draining:
+        return None
+    await asyncio.wait({task}, timeout=2.0)          # the longest way out takes less
+    ended = task.cancelled()
+    late = [name for at, name in began if at > turn]
+    task.cancel()
+    await asyncio.sleep(5.0)                         # whatever it left behind ends in here
+    assert loop.errors == [] and (not ended or lane.current is None)
+    if ended and release == "works" and second is None:
+        assert q._lease.holder is None
+    return ended, late
+
+
+def _stop_everywhere(*ways):
+    """That schedule stopped at every turn until it is over: how many stops, how many of them were
+    lost, and how many let a job start."""
+    lost = started = 0
+    for stops in itertools.count():
+        seen = run_virtual(_stop_at(stops + 2, *ways))       # turn 1 is the one that sets it up
+        if seen is None:
+            return stops, lost, started
+        ended, late = seen
+        lost, started = lost + (not ended), started + bool(late)
+
+
+@pytest.mark.parametrize("release", RELEASE)
+def test_NO_job_starts_after_a_stop_whatever_fails_on_the_way_out(release):
+    """Every turn of the loop, over what an overrun meets on the way out. A job whose task was
+    handed to the loop before the stop is the running one; any other would be a new one.
+
+    One ``JOB`` and two ``SECOND`` here; the whole crossing is sixty thousand stops, a minute."""
+    stops = 0
+    for ways in itertools.product(JOB[1:2], [release], REMOVE, ON_TIMEOUT, SECOND[:2]):
+        tried, lost, started = _stop_everywhere(*ways)
+        assert (lost, started) == (0, 0), f"{ways}: of {tried} stops"
+        stops += tried
+    assert stops > 1000, f"the control: only {stops} stops were tried"
 
 
 # ── what the lane leaves behind ──────────────────────────────────────────────────────

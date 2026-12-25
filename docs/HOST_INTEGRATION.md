@@ -287,6 +287,14 @@ see two cancellations: do first what the second one must not cut short.
 Only a cancellation of the lane itself ends it, never a job that ended cancelled. A second
 cancellation cuts the grace short.
 
+**A stop always wins.** Whatever fails on the way out — the release of the lock, the removal,
+`on_timeout` — no other job starts and `run()` ends cancelled. A port that answers a cancellation
+with an error of its own, or that carries on as if nothing had happened, does not hide it either:
+everything of yours that the lane awaits runs in a task of its own, and the lane only waits for it.
+So tie nothing to the current task, such as a connection kept per task. A call that ends cancelled
+when nobody stopped the lane is a failure like any other; where it ends `run()`, it does so as the
+cause of a `RuntimeError`.
+
 `run()` releases the lock on its way out, so the next process does not wait for this one's
 connection to time out. A `housekeeping` that raises ends `run()` (and releases the lock) — it owns
 its errors.

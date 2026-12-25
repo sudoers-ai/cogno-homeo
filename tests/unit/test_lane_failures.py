@@ -354,6 +354,44 @@ def test_each_row_has_a_count_of_its_own():
     run_virtual(main())
 
 
+@pytest.mark.parametrize("before", ["it ran", "it was dropped", "somebody else led"])
+def test_a_job_under_an_id_used_BEFORE_does_not_inherit_its_failures(before):
+    """A queue may give an id again once its row is gone (the double does). The new job's first
+    failure is its first, whatever became of the old one: it ran in the end, it was dropped, or
+    another process took it while this one did not lead."""
+    async def main():
+        lease = Lease()
+        q = Store(lease=lease)
+        await q.push(name="old")
+        told, failed = Told(q), {"old": 0, "new": 0}
+        fails = {"old": 5 if before == "it was dropped" else 4, "new": 4}
+
+        def parse(row):
+            if failed[row["name"]] < fails[row["name"]]:
+                failed[row["name"]] += 1
+                raise ValueError(QUOTED)
+            return dict(row)
+
+        task = asyncio.ensure_future(_lane(q, told, parse=parse).run(lead_retry_s=30.0))
+        if before == "somebody else led":
+            await _until(lambda: failed["old"] == 4)
+            lease.holder = object()
+            await asyncio.sleep(30.0)
+            await q.remove(1)
+            lease.holder = None
+        else:
+            await _until(lambda: not q._rows)
+        assert await q.push(name="new") and q._rows[0]["id"] == 1, "the control: the id came back"
+        await _until(lambda: task.done() or not q._rows)
+        await _stopped(task)
+        assert failed["new"] == 4, "it was dropped before its fifth failure"
+        assert told.heard[-1] == ("result", "new", "done", [])
+        dropped = [("error", "old", "JobNotStarted", [])] if before == "it was dropped" else []
+        assert told.of("error") == dropped
+
+    run_virtual(main())
+
+
 def test_while_one_process_waits_ANOTHER_takes_the_lane_and_the_row():
     async def main():
         lease, rows = Lease(), []

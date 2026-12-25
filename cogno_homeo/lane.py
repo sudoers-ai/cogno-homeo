@@ -101,7 +101,9 @@ class JobQueue(Protocol):
     A row is a ``Mapping`` that carries the queue's own ``id`` (and a ``kind`` when
     kinds are filtered). ``peek`` returns the OLDEST row whose kind is in ``kinds``
     (any kind when ``None``) without taking it; ``remove`` drops it once it ran, and
-    removing a row that is already gone is a no-op. The lane tells rows apart by ``id``.
+    removing a row that is already gone is a no-op. The lane tells rows apart by ``id``, so
+    an id had better name one row for good: given to another while a lane waits to try the
+    first again, it carries the failures of the first over to it.
     Pushing is the producers' business and not part of this port."""
 
     async def peek(
@@ -437,6 +439,7 @@ class LeaderLane:
                         # Whoever leads now has the row this lane could not remove, if any.
                         self._report()
                         failures = 0
+                        strikes.forget()
                         await asyncio.sleep(lead_retry_s)
                         continue
                     await self.beat("")
@@ -448,6 +451,7 @@ class LeaderLane:
                     if not await self._pass(strikes):
                         await asyncio.sleep(poll_s)
                     failures = 0
+                    strikes.forget()       # that row is gone, and its id may come back on another
                     continue
                 except _Failed as broken:
                     failed = broken

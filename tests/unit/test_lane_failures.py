@@ -1690,6 +1690,34 @@ def test_a_label_or_a_beat_hook_that_RAISES_costs_the_job_nothing_and_logs_nothi
     run_virtual(main())
 
 
+@pytest.mark.parametrize("fails", ["the label", "the beat"])
+def test_a_beat_hook_that_RAISES_does_not_stop_the_beats_of_a_running_job(fails):
+    async def main():
+        def label(_job):
+            if fails == "the label":
+                raise KeyError(QUOTED)
+            return "j"
+
+        def broken_hook(_exc):
+            raise LookupError(QUOTED)
+
+        async def work(_job):
+            await asyncio.sleep(5.5)
+
+        q = Store(breaks=lambda step: step == "beat" and fails == "the beat" and now() < 2.5)
+        await q.push(name="j")
+        told = Told(q)
+        lane = _lane(q, told, work=work, label=label, beat_s=1.0, on_beat_error=broken_hook,
+                     deadline=_seconds(9.0))
+        assert await lane.drain_one()
+        assert len(told.of("result")) == 1
+        beats = [running for step, running in q.log if step == "beat"]
+        assert beats == ["" if fails == "the label" else "j"] * 6, "the heart stopped in silence"
+        assert (await q.status())["beat_age_s"] == pytest.approx(0.5)
+
+    run_virtual(main())
+
+
 # ── the numbers ──────────────────────────────────────────────────────────────────────
 
 

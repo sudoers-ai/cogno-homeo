@@ -325,7 +325,8 @@ class LeaderLane:
       Raising from it ends :meth:`run`, as from any hook: the way to hand a dead
       connection to a supervisor at the first failure.
     * ``on_beat_error(exc)`` receives a beat that failed: a missed beat shows as a
-      stale lane, never as a crash.
+      stale lane, never as a crash. While a job runs, what it raises is dropped and the
+      beats go on; between jobs it ends :meth:`run`, as from any hook.
     * ``housekeeping()`` runs on the LEADER at most every ``housekeeping_s`` of
       ``clock``. It owns its errors: one that raises ends :meth:`run`, which releases
       the lock on its way out, so another process takes over.
@@ -511,10 +512,13 @@ class LeaderLane:
         try:
             running = self._label(job)
         except Exception as exc:  # noqa: BLE001 — a job with no name still beats
-            self._on_beat_error(exc)
             running = ""
+            with contextlib.suppress(Exception):
+                self._on_beat_error(exc)
         while True:
-            await self.beat(running)
+            # Nobody waits for this task: a hook that raises would only end the beats, in silence.
+            with contextlib.suppress(Exception):
+                await self.beat(running)
             await asyncio.sleep(self.beat_s)
 
     async def drain_one(self) -> bool:

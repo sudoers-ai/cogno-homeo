@@ -24,7 +24,7 @@ The specialized edge depends on the generic kernel — never the other way aroun
 
 | Piece | What it does |
 | --- | --- |
-| `CircuitBreaker` | per-key state machine (`closed → open → half-open`); stops hammering a dead provider, and probes it with ONE trial call at a time once the cooldown passed. State behind the `StateStore` port. |
+| `CircuitBreaker` | per-key state machine (`closed → open → half-open`); stops hammering a dead provider, and probes it with ONE trial call at a time once the cooldown passed. `is_open` only reads; `admit` lets a call through. State behind the `StateStore` port. |
 | `RetryPolicy` | full-jitter exponential backoff (pure math; the sleep happens in the executor). |
 | `MetricsSink` (Protocol) | reliability telemetry seam — one `AttemptRecord` per attempt. Host plugs Prometheus/logs; default discards. |
 | `resilient_call(...)` | the signature-agnostic executor that composes the three over an ordered candidate list. |

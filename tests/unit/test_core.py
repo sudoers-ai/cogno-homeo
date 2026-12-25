@@ -1,6 +1,9 @@
 """Unit tests for resilient_call — the signature-agnostic executor."""
 
+import asyncio
+
 import pytest
+from virtual_time import run_virtual
 
 from cogno_homeo.breaker import CircuitBreaker
 from cogno_homeo.core import NoCandidateAvailable, resilient_call
@@ -107,6 +110,22 @@ async def test_retry_same_candidate_then_succeeds():
     out = await resilient_call([f], lambda c: c.run(), policy=policy)
     assert out == "recovered"
     assert f.calls == 3
+
+
+def test_a_retry_waits_the_policys_backoff_and_the_first_try_waits_nothing():
+    tried = []
+
+    async def down(_candidate):
+        tried.append(asyncio.get_running_loop().time())
+        raise RuntimeError("down")
+
+    async def main():
+        policy = RetryPolicy(max_retries=2, base_ms=100, factor=3.0, jitter=False)
+        with pytest.raises(RuntimeError):
+            await resilient_call(["a"], down, policy=policy)
+
+    run_virtual(main())
+    assert tried == [0.0, 0.1, 0.4]
 
 
 async def test_metrics_recorded_per_attempt():

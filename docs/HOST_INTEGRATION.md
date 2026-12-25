@@ -66,20 +66,72 @@ The key is an **opaque string you compose** — the kernel never interprets it
 | Rate-limit / 401 on a **tenant's own** key (BYOK) | per-tenant | `openai:byok:{tenant}` |
 
 Keying BYOK per-tenant prevents one customer's bad key from tripping the breaker
-for everyone (noisy-neighbor). For finer control you can run two checks — a
-global breaker for infra outages and a per-credential one for auth/quota — and
-route `record_failure` by the error class.
+for everyone (noisy-neighbor). For finer control one call can answer to two keys — a
+global one for infra outages and a per-credential one for auth/quota — with
+`record_failure` routed by the error class; the shape is at the end of this section.
 
-**Half-open is one trial at a time.** Once `cooldown_s` passed, the next caller is let through as
-the trial and every other one is refused until it reports: a success closes the breaker, a failure
-reopens it for a whole new cooldown. A trial that never reports — its caller was cancelled, or
-timed out around the call — is given up after `trial_timeout_s` (`cooldown_s` by default), and the
-next caller becomes the trial. Set `trial_timeout_s` above the longest one call may take, or a slow
-trial is overtaken by a second one.
+**Half-open is one trial at a time.** Once `cooldown_s` passed, the next caller admitted is the
+trial and every other one is refused until it reports: a success closes the breaker, a failure
+reopens it for a whole new cooldown.
 
-`is_open(key)` is therefore the **gate**, not a query: on a key past its cooldown its `False` hands
-the trial to whoever asked, who is expected to call `record_success` or `record_failure`
-(`resilient_call` does all of it). A status page reads `breaker.store.get(key).status` instead.
+**Asking is not being admitted.** `is_open(key)` only reads: a status page may poll it as often as
+it likes. `admit(key)` lets one call through and is the only way to become the trial.
+`resilient_call` does it for you, once per candidate; a host that drives the breaker by hand gates
+with `admit`, and a caller that got `True` owes the breaker an ending:
+
+| How the call ended | Call |
+| --- | --- |
+| it worked | `record_success(key)` |
+| it failed, and the failure is the key's | `record_failure(key)` |
+| it will never say (the caller was cancelled, its own code raised) | `withdraw(key)` — the next caller may be the trial at once |
+
+A trial that does none of them — its process died, over a shared store — is given up after
+`trial_timeout_s`, and the next caller becomes the trial.
+
+**`trial_timeout_s` must exceed the wrapped call's own timeout.** Otherwise a slow trial is taken
+for lost while it still runs, and a second one starts beside it. It is `cooldown_s` by default,
+which is too short for a call that may take longer. Tell the breaker the timeout of ONE attempt and
+the default is right by itself: `CircuitBreaker(attempt_timeout_s=60.0)` waits for twice that (or for
+`cooldown_s`, if that is longer), and refuses a `trial_timeout_s` that does not exceed it.
+
+**Never put one call inside another over the SAME breaker and key.** The outer call holds the trial
+the inner one asks for: the inner one is refused, the outer one counts that as a failure, and the
+key never closes again. One admission per real call — the breaker goes on the innermost loop only:
+
+```python
+# WRONG: two admissions for one call
+await resilient_call(chain, lambda c: resilient_call([c], do_call, breaker=b), breaker=b)
+
+# RIGHT: only the call that reaches the provider is gated (or make it one flat chain)
+await resilient_call(chain, lambda c: resilient_call([c], do_call, breaker=b))
+```
+
+For two keys on one call, admit both, and hand back the first if the second refuses:
+
+```python
+if not breaker.admit(shared):
+    raise ProviderDown
+try:
+    if not breaker.admit(own):
+        raise CredentialRefused
+    try:
+        result = await do_call()
+    except AuthError:
+        breaker.record_success(shared)     # the provider answered
+        breaker.record_failure(own)
+        raise
+    except Exception:
+        breaker.record_failure(shared)     # says nothing about the credential
+        raise
+    else:
+        breaker.record_success(shared)
+        breaker.record_success(own)
+        return result
+    finally:
+        breaker.withdraw(own)              # a no-op once the key has reported
+finally:
+    breaker.withdraw(shared)
+```
 
 ---
 
@@ -100,9 +152,12 @@ CircuitBreaker(store=RedisStateStore(redis_client))
 
 `BreakerState` is a small dataclass (`status`, `failures`, `opened_at`) — trivial
 to (de)serialize. `opened_at` is when the key opened or, in half-open, when the trial in flight
-was let through, by the breaker's `now`: over a store shared by several machines inject a clock
-they share (`now=time.time`), because the default monotonic one means nothing outside its own.
-The port has no test-and-set, so two workers that ask in the same instant may each get a trial.
+was let through (`None` there: nobody is trying), by the breaker's `now`: over a store shared by
+several machines inject a clock they share (`now=time.time`), because the default monotonic one
+means nothing outside its own. A time in the future counts as passed — a clock that went back must
+not refuse a key for as long as it went back — so a machine whose clock runs behind may start a
+trial early, by at most that much. The port has no test-and-set, so two workers that ask in the
+same instant may each get a trial.
 
 ---
 

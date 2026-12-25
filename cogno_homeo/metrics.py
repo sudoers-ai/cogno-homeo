@@ -20,6 +20,10 @@ from typing import Optional, Protocol, runtime_checkable
 
 @dataclass
 class AttemptRecord:
+    """One attempt. ``error`` is the TEXT of what the attempt raised, for the host to
+    classify: somebody else wrote it and it may quote the request, so a sink that logs
+    should keep it out of the line."""
+
     provider: str
     ok: bool
     elapsed_ms: float

@@ -19,6 +19,7 @@
   others are now refused until the trial reports; a success closes, a failure reopens for a whole
   new cooldown. `is_open` is the gate that hands the trial out: to look without taking it, read
   `store.get(key).status`.
+- The DEBUG line of a failed attempt names the exception's class, no longer its text.
 
 ### Added
 
@@ -27,6 +28,8 @@
   `BreakerState` keeps its three fields, so a store written for it works unchanged; in half-open
   `opened_at` is when the trial started.
 - `JobNotStarted`, exported at the top level.
+- `tests/unit/test_no_exception_text_in_logs.py`: no log line and no raised message of the package
+  carries the text of an exception.
 
 ## Unreleased — a liveness notebook for background loops moves here from the reference host (2026-12-10)
 

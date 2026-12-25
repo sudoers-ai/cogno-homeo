@@ -40,6 +40,14 @@ nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG:
 `reason=parse_failed` ou `reason=deadline_failed`), `event=lane_job_timeout` e
 `event=lane_beat_failed`.
 
+## Nenhuma linha leva o texto de uma exceção
+
+As exceções que este kernel trata são de quem o chama (o erro HTTP de um provedor, o
+de um driver) e o texto delas pode citar o pedido, uma chave ou um dado pessoal. As
+linhas e as mensagens levantadas aqui levam só a **classe** (`type(exc).__name__`), e
+`tests/unit/test_no_exception_text_in_logs.py` confere o pacote inteiro. O texto chega
+ao host por um só caminho, que não é log: `AttemptRecord.error`, no `MetricsSink`.
+
 ## Exceção: `cogno_homeo.loop_beats`
 
 O notebook `LoopBeats` (`cogno_homeo.loop_beats`) é a única parte desta lib que

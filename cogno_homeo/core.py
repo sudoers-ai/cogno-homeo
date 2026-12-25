@@ -83,7 +83,7 @@ async def resilient_call(
                     breaker.record_failure(k)
                 logger.debug(
                     "event=attempt key=%s ok=false retry_index=%d latency_ms=%.1f error=%s",
-                    k, retry_index, (time.perf_counter() - t0) * 1000.0, exc,
+                    k, retry_index, (time.perf_counter() - t0) * 1000.0, type(exc).__name__,
                 )
                 continue
 

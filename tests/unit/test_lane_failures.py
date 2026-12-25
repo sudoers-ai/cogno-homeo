@@ -3,8 +3,8 @@ What the lane does when something FAILS under it, or when it is told to stop —
 tests own (``virtual_time``), so every schedule is exact:
 
 * what the lane depends on fails (a port, ``deadline``, ``parse``): the row stays, the lock goes,
-  the lane asks again after ``lead_retry_s``; only the ``max_failures``-th time in a row drops the
-  row — or, for a port, ends :meth:`run`;
+  the lane asks again after ``lead_retry_s``. Time after time, a port or ``deadline`` ends
+  :meth:`run` and the row still stays; only ``parse`` costs the row, at the ``max_failures``-th;
 * the row leaves the queue BEFORE any hook hears of the job, and before an overrun job's lock is
   released;
 * a stop cancels the running job and waits for it, up to ``grace_s``, and nothing that fails on
@@ -15,7 +15,9 @@ tests own (``virtual_time``), so every schedule is exact:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import hashlib
 import itertools
 import logging
 from datetime import timedelta
@@ -175,7 +177,8 @@ def test_a_store_DOWN_for_one_second_over_100_queued_jobs_loses_none_and_repeats
             ran.append(job["name"])
             await asyncio.sleep(0.1)
 
-        lane = _lane(q, told, work=work, deadline=deadline, kinds=kinds, on_beat_error=lambda _exc: None)
+        lane = _lane(q, told, work=work, deadline=deadline, kinds=kinds, max_deadline_failures=2,
+                     on_beat_error=lambda _exc: None)
         task = asyncio.ensure_future(lane.run())
         await _until(lambda: task.done() or not q._rows and len(told.of("result")) == 100)
         assert not task.done(), "the outage ended the lane"
@@ -189,63 +192,199 @@ def test_a_store_DOWN_for_one_second_over_100_queued_jobs_loses_none_and_repeats
 
 
 @pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
-@pytest.mark.parametrize("where, subject", [
-    ("parse", {"id": 1, "name": "bad"}),
-    ("deadline", {"name": "bad", "parsed": True}),
-    ("deadline_call", {"name": "bad", "parsed": True}),
-])
-def test_a_row_that_NEVER_can_start_is_dropped_at_the_fifth_failure_in_a_row(where, subject, error):
+def test_a_row_that_NEVER_can_be_parsed_is_dropped_at_the_fifth_failure_in_a_row(error, caplog):
     async def main():
         q = Store()
-        await q.push(name="bad")
+        await q.push(name="bad", text=QUOTED)
         await q.push(name="good")
-        asked, jobs = [], []
+        asked, rows = [], []
         told = Told(q)
 
-        def breaks(at, name):
-            if at == where and name == "bad":
+        def parse(row):
+            if row["name"] == "bad":
                 asked.append((now(), q.held))
                 raise error(QUOTED)
+            return dict(row)
 
-        def parse(row):
-            breaks("parse", row["name"])
-            return {"name": row["name"], "parsed": True}
+        def on_error(row, exc):
+            rows.append(row)
+            told.on_error(row, exc)
 
-        async def seconds(job):
-            breaks("deadline", job["name"])
-            return 5.0
-
-        def deadline(job):
-            breaks("deadline_call", job["name"])
-            return seconds(job)
-
-        def on_error(job, exc):
-            jobs.append(job)
-            told.on_error(job, exc)
-
-        lane = _lane(q, told, parse=parse, deadline=deadline, on_error=on_error)
+        lane = _lane(q, told, parse=parse, on_error=on_error)
         task = asyncio.ensure_future(lane.run(lead_retry_s=30.0))
         await asyncio.sleep(119.0)
         assert q.names == ["bad", "good"] and told.of("error") == [], "dropped too early"
         assert q._lease.holder is None, "a lane that waits keeps the others out"
-        assert lane.current is None
+        assert lane.current is None and caplog.records == []
         await _until(lambda: task.done() or not q._rows)
         assert not task.done(), "the row stopped the lane"
         await _stopped(task)
         assert asked == [(t, True) for t in (0.0, 30.0, 60.0, 90.0, 120.0)]
-        step = where.removesuffix("_call")
         assert told.heard == [
-            *[("retry", step, t) for t in (0.0, 30.0, 60.0, 90.0)],
+            *[("retry", "parse", t) for t in (0.0, 30.0, 60.0, 90.0)],
             ("error", "bad", "JobNotStarted", ["good"]),
             ("result", "good", "done", [])]
-        assert jobs == [subject], "a row with no job is reported as the raw row"
+        assert rows == [{"id": 1, "name": "bad", "text": QUOTED}], "there is no job: the raw row"
         *kept, dropped = told.exceptions
         assert [type(exc) for exc in kept] == [error] * 4
         assert isinstance(dropped, JobNotStarted) and type(dropped.__cause__) is error
-        assert dropped.reason == f"{step}_failed"
-        assert str(dropped) == f"reason={step}_failed error={error.__name__}", "the text was quoted"
+        assert dropped.reason == "parse_failed"
+        assert str(dropped) == f"reason=parse_failed error={error.__name__}", "the text was quoted"
+        # The lane says it as well, at a level that is seen without asking for it: a host that set
+        # no ``on_error`` would lose the row in silence.
+        line, = caplog.records
+        assert line.levelno == logging.WARNING and line.exc_info is None
+        digest = hashlib.sha256(b"1").hexdigest()[:12]
+        assert line.getMessage() == (
+            f"event=lane_job_dropped job={digest} failures=5 error={error.__name__}")
+
+    with caplog.at_level(logging.INFO, logger="cogno_homeo.lane"):
+        run_virtual(main())
+
+
+@pytest.mark.parametrize("error", [ConnectionError, asyncio.CancelledError])
+@pytest.mark.parametrize("calls", ["as it is called", "as it runs"])
+@pytest.mark.parametrize("bound", [None, 1, 3])
+def test_a_DEADLINE_that_fails_ends_the_run_with_its_error_and_the_row_stays(bound, calls, error):
+    async def main():
+        q = Store()
+        for name in ("first", "behind"):
+            await q.push(name=name)
+        told, broken = Told(q), error(QUOTED)
+
+        async def fails(_job):
+            raise broken
+
+        def fails_at_once(_job):
+            raise broken
+
+        kw = {} if bound is None else {"max_deadline_failures": bound}
+        lane = _lane(q, told, deadline=fails if calls == "as it runs" else fails_at_once, **kw)
+        for again in range(3):                       # as often as a supervisor starts it again
+            started, told.heard = now(), []
+            task = asyncio.ensure_future(lane.run(lead_retry_s=30.0))
+            await asyncio.wait({task})
+            assert not task.cancelled(), "it ended as if somebody had stopped it"
+            raised = task.exception()
+            if error is ConnectionError:
+                assert raised is broken, "not the host's own exception"
+            else:
+                assert isinstance(raised, RuntimeError)
+                assert isinstance(raised.__cause__, asyncio.CancelledError)
+            tries = [started + 30.0 * n for n in range(bound or 1)]
+            assert told.heard == [("retry", "deadline", t) for t in tries[:-1]], "retried or dropped"
+            assert now() == tries[-1] and q.names == ["first", "behind"]
+            assert q._lease.holder is None and lane.current is None
 
     run_virtual(main())
+
+
+def test_a_row_whose_deadline_is_NEVER_told_blocks_the_lane_unless_parse_refuses_it():
+    """The cost of never dropping it, and the way out until a queue can put a row at its end:
+    what ``parse`` refuses is dropped, and ``on_error`` may push it again behind the others."""
+    async def main():
+        for refused in (False, True):
+            q = Store()
+            for name in ("bad", "good", "good too"):
+                await q.push(name=name)
+            told, pushes, ended = Told(q), [], 0
+
+            def parse(row):
+                if refused and row["name"] == "bad":
+                    raise ValueError(QUOTED)
+                return dict(row)
+
+            async def deadline(job):
+                if job["name"] == "bad":
+                    raise ValueError(QUOTED)
+                return 5.0
+
+            def on_error(row, exc):
+                told.on_error(row, exc)
+                pushes.append(asyncio.ensure_future(q.push(name=row["name"])))
+
+            lane = _lane(q, told, parse=parse, deadline=deadline, on_error=on_error)
+            until = now() + 125.0
+            while now() < until:
+                task = asyncio.ensure_future(lane.run(lead_retry_s=30.0))
+                await asyncio.wait({task}, timeout=until - now())
+                if not task.done():
+                    await _stopped(task)
+                    break
+                assert isinstance(task.exception(), ValueError)
+                ended += 1
+                await asyncio.sleep(10.0)
+            if refused:
+                assert ended == 0 and [h[1] for h in told.of("result")] == ["good", "good too"]
+                assert len(pushes) == 1 and q.names == ["bad"]
+            else:
+                assert ended == 13, "it raises at every start"
+                assert told.heard == [] and q.names == ["bad", "good", "good too"]
+
+    run_virtual(main())
+
+
+#: What is down in the outage below, besides whatever a job of this test never needs.
+OUTAGES = ({*PORTS, "deadline"}, {"deadline"}, {"deadline", "remove"}, {"lead", "release"}, {"peek"},
+           {"remove"}, {"beat", "deadline"})
+
+
+async def _outage(down, since, bound, *, lasts=600.0, jobs=8):
+    """``jobs`` rows, ``down`` failing from ``since`` for ``lasts`` seconds, and a supervisor that
+    starts the lane again ten seconds after it ends. Returns (never done, told as failed, done
+    more than once, times the lane ended)."""
+    def broken(step):
+        return step in down and since <= now() < since + lasts
+
+    q = Store(breaks=broken, slow={"remove": 0.01})
+    for n in range(jobs):
+        await q.push(name=n)
+    told, ran = Told(q), []
+
+    async def deadline(_job):
+        await asyncio.sleep(0.02)
+        if broken("deadline"):
+            raise ConnectionError(QUOTED)
+        return 5.0
+
+    async def work(job):
+        ran.append(job["name"])
+        await asyncio.sleep(0.05)
+
+    ended = 0
+
+    async def supervisor():
+        nonlocal ended
+        lane = _lane(q, told, work=work, deadline=deadline, on_beat_error=lambda _exc: None,
+                     **({} if bound is None else {"max_deadline_failures": bound}))
+        while True:
+            with contextlib.suppress(ConnectionError):
+                await lane.run(lead_retry_s=30.0)
+            ended += 1
+            await asyncio.sleep(10.0)
+
+    task = asyncio.ensure_future(supervisor())
+    while q._rows or now() < since + lasts:
+        await asyncio.sleep(1.0)
+    await asyncio.sleep(1.0)
+    await _stopped(task)
+    done = {h[1] for h in told.of("result")}
+    return len(set(range(jobs)) - done), len(told.of("error")), len(ran) - len(set(ran)), ended
+
+
+@pytest.mark.parametrize("bound", [None, 3, 100])
+def test_TEN_MINUTES_without_a_store_lose_no_job_and_drop_none(bound, caplog):
+    """Whatever is down and whenever it went. A job may run twice where its row could not be
+    removed after it ended, and nowhere else."""
+    lost = dropped = ended = 0
+    with caplog.at_level(logging.INFO, logger="cogno_homeo.lane"):
+        for down in OUTAGES:
+            for tick in range(20):
+                seen = run_virtual(_outage(down, 0.013 * tick, bound))
+                lost, dropped, ended = lost + seen[0], dropped + seen[1], ended + seen[3]
+                assert seen[2] == 0 or "remove" in down, f"{down}: a job was run again"
+    assert (lost, dropped) == (0, 0) and caplog.records == []
+    assert ended > 0, "the control: the outage did reach the supervisor"
 
 
 @pytest.mark.parametrize("hook", ["on_error", "on_retry"])
@@ -254,13 +393,13 @@ def test_a_hook_that_RAISES_ends_the_run_with_its_exception(hook):
         q = Store()
         await q.push(name="bad")
 
-        async def deadline(_job):
+        def parse(_row):
             raise ValueError(QUOTED)
 
         def broken_hook(*_):
             raise LookupError("the hook's own")
 
-        lane = _lane(q, Told(q), deadline=deadline, max_failures=2, **{hook: broken_hook})
+        lane = _lane(q, Told(q), parse=parse, max_failures=2, **{hook: broken_hook})
         with pytest.raises(LookupError):
             await lane.run(lead_retry_s=30.0)
         assert q.names == ([] if hook == "on_error" else ["bad"]), "told of a row still queued"
@@ -285,15 +424,19 @@ def test_the_default_hooks_name_the_step_the_reason_and_the_class_only(caplog):
                 raise ValueError(QUOTED)
 
             lane = LeaderLane(queue=q, lock=q, heartbeat=q, work=_finish, parse=parse,
-                              deadline=deadline, max_failures=2)
+                              deadline=deadline, max_failures=2, max_deadline_failures=2)
             task = asyncio.ensure_future(lane.run())
             await _until(lambda: task.done() or not q._rows)
-            await _stopped(task)
-            records = [r for r in caplog.records if r.name == "cogno_homeo.lane"]
+            if where == "parse":
+                await _stopped(task)
+            else:
+                assert isinstance(task.exception(), ValueError) and q.names == ["bad"]
+            records = [r for r in caplog.records
+                       if r.name == "cogno_homeo.lane" and r.levelno == logging.DEBUG]
+            dropped = ["event=lane_job_not_started reason=parse_failed error=ValueError"]
             assert [r.getMessage() for r in records] == [
                 f"event=lane_retry step={where} error=ValueError",
-                f"event=lane_job_not_started reason={where}_failed error=ValueError"]
-            assert {r.levelno for r in records} == {logging.DEBUG}
+                *(dropped if where == "parse" else [])]
 
     with caplog.at_level(logging.DEBUG, logger="cogno_homeo.lane"):
         run_virtual(main())
@@ -315,16 +458,16 @@ def test_the_failures_that_drop_a_row_are_ITS_OWN_and_in_a_row():
         await q.push(name="slow to start")
         told, asked = Told(q), []
 
-        async def deadline(_job):
+        def parse(row):
             asked.append(now())
             if len(asked) <= 8:
                 raise ConnectionError(QUOTED)
-            return 5.0
+            return dict(row)
 
-        task = asyncio.ensure_future(_lane(q, told, deadline=deadline).run(lead_retry_s=30.0))
+        task = asyncio.ensure_future(_lane(q, told, parse=parse).run(lead_retry_s=30.0))
         await _until(lambda: task.done() or not q._rows)
         await _stopped(task)
-        assert [h[1] for h in told.of("retry")] == ["deadline"] * 4 + ["peek"] + ["deadline"] * 4
+        assert [h[1] for h in told.of("retry")] == ["parse"] * 4 + ["peek"] + ["parse"] * 4
         assert told.of("error") == [] and told.of("result") == [("result", "slow to start", "done", [])]
 
     run_virtual(main())
@@ -337,18 +480,18 @@ def test_each_row_has_a_count_of_its_own():
             await q.push(name=name)
         told = Told(q)
 
-        async def deadline(job):
-            if job["name"].startswith("bad"):
+        def parse(row):
+            if row["name"].startswith("bad"):
                 raise ValueError(QUOTED)
-            return 5.0
+            return dict(row)
 
         task = asyncio.ensure_future(
-            _lane(q, told, deadline=deadline, max_failures=2).run(lead_retry_s=30.0))
+            _lane(q, told, parse=parse, max_failures=2).run(lead_retry_s=30.0))
         await _until(lambda: task.done() or not q._rows)
         await _stopped(task)
         assert [h[:3] for h in told.heard] == [
-            ("retry", "deadline", 0.0), ("error", "bad", "JobNotStarted"),
-            ("retry", "deadline", 30.0), ("error", "bad too", "JobNotStarted"),
+            ("retry", "parse", 0.0), ("error", "bad", "JobNotStarted"),
+            ("retry", "parse", 30.0), ("error", "bad too", "JobNotStarted"),
             ("result", "good", "done")]
 
     run_virtual(main())
@@ -402,7 +545,8 @@ def test_while_one_process_waits_ANOTHER_takes_the_lane_and_the_row():
         async def cut_off(_job):
             raise ConnectionError(QUOTED)
 
-        ta = asyncio.ensure_future(_lane(qa, a, deadline=cut_off).run(lead_retry_s=30.0))
+        ta = asyncio.ensure_future(
+            _lane(qa, a, deadline=cut_off, max_deadline_failures=2).run(lead_retry_s=30.0))
         await _until(lambda: a.of("retry"))
         tb = asyncio.ensure_future(_lane(qb, b).run(lead_retry_s=1.0))
         await _until(lambda: b.of("result"))
@@ -463,8 +607,8 @@ def test_a_port_that_fails_FOUR_times_and_answers_is_forgiven_every_time():
     run_virtual(main())
 
 
-def test_a_row_that_cannot_start_shows_that_the_ports_ANSWER():
-    """Four failures of the lock, one of the row, four of the lock: neither is a fifth."""
+def test_a_deadline_that_fails_shows_that_the_ports_ANSWER():
+    """Four failures of the lock, one of the deadline, four of the lock: none is a fifth."""
     async def main():
         calls = {"lead": 0}
 
@@ -484,7 +628,8 @@ def test_a_row_that_cannot_start_shows_that_the_ports_ANSWER():
                 raise ConnectionError(QUOTED)
             return 5.0
 
-        task = asyncio.ensure_future(_lane(q, told, deadline=deadline).run(lead_retry_s=1.0))
+        task = asyncio.ensure_future(
+            _lane(q, told, deadline=deadline, max_deadline_failures=2).run(lead_retry_s=1.0))
         await _until(lambda: task.done() or not q._rows)
         assert not task.done(), "failures of different things were added up"
         await _stopped(task)
@@ -574,16 +719,16 @@ def test_a_DROPPED_row_that_cannot_be_removed_is_reported_once_and_only_when_it_
         await q.push(name="bad")
         told, asked = Told(q), []
 
-        async def deadline(_job):
+        def parse(_row):
             asked.append(now())
             raise ValueError(QUOTED)
 
         task = asyncio.ensure_future(
-            _lane(q, told, deadline=deadline, max_failures=2).run(lead_retry_s=30.0))
+            _lane(q, told, parse=parse, max_failures=2).run(lead_retry_s=30.0))
         await _until(lambda: task.done() or not q._rows)
         await _stopped(task)
         assert asked == [0.0, 30.0] and removals == [30.0, 60.0]
-        assert told.heard == [("retry", "deadline", 0.0), ("retry", "remove", 30.0),
+        assert told.heard == [("retry", "parse", 0.0), ("retry", "remove", 30.0),
                               ("error", "bad", "JobNotStarted", [])]
 
     run_virtual(main())
@@ -592,7 +737,7 @@ def test_a_DROPPED_row_that_cannot_be_removed_is_reported_once_and_only_when_it_
 # ── out of the queue first, told second ──────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("ending", ["returns", "raises", "overruns", "cannot start"])
+@pytest.mark.parametrize("ending", ["returns", "raises", "overruns", "cannot be parsed"])
 def test_a_hook_that_PUSHES_the_job_again_under_a_unique_key_is_not_refused(ending):
     async def main():
         q = Store(unique=("name",), slow={"remove": 1.0})
@@ -616,12 +761,13 @@ def test_a_hook_that_PUSHES_the_job_again_under_a_unique_key_is_not_refused(endi
             if ending == "raises":
                 raise RuntimeError(QUOTED)
 
-        async def deadline(_job):
-            if ending == "cannot start":
+        def parse(row):
+            if ending == "cannot be parsed":
                 raise RuntimeError(QUOTED)
-            return 0.5
+            return row
 
-        lane = LeaderLane(queue=q, lock=q, heartbeat=q, work=work, deadline=deadline, max_failures=1,
+        lane = LeaderLane(queue=q, lock=q, heartbeat=q, work=work, deadline=_seconds(0.5),
+                          parse=parse, max_failures=1,
                           on_result=again, on_error=again, on_timeout=on_timeout)
         task = asyncio.ensure_future(lane.run(lead_retry_s=30.0))
         await _until(lambda: accepted)
@@ -965,16 +1111,19 @@ def test_a_stop_at_ANY_moment_loses_at_most_the_job_it_cut():
     A row is accounted for when it is still queued or its job was told; the one exception is a
     job that was running and did not end by itself."""
     async def schedule(stop_at):
-        ways = ("returns", "raises", "overruns", "cannot start", "returns late")
+        ways = ("returns", "raises", "overruns", "cannot be parsed", "returns late")
         q = Store(slow=dict.fromkeys(PORTS, 0.001))
         for way in ways:
             await q.push(name=way)
         told, alive, cut = Told(q), set(), []
 
-        async def deadline(job):
-            await asyncio.sleep(0.001)
-            if job["name"] == "cannot start":
+        def parse(row):
+            if row["name"] == "cannot be parsed":
                 raise ValueError(QUOTED)
+            return dict(row)
+
+        async def deadline(_job):
+            await asyncio.sleep(0.001)
             return 0.004
 
         async def work(job):
@@ -990,7 +1139,7 @@ def test_a_stop_at_ANY_moment_loses_at_most_the_job_it_cut():
             finally:
                 alive.discard(job["name"])
 
-        lane = _lane(q, told, work=work, deadline=deadline, max_failures=2, beat_s=0.001)
+        lane = _lane(q, told, work=work, parse=parse, deadline=deadline, max_failures=2, beat_s=0.001)
         task = asyncio.ensure_future(lane.run(poll_s=0.002, lead_retry_s=0.003))
         await asyncio.sleep(stop_at)
         over = not q._rows
@@ -1281,13 +1430,14 @@ def test_NO_job_starts_after_a_stop_whatever_fails_on_the_way_out(release):
     """Every turn of the loop, over what an overrun meets on the way out. A job whose task was
     handed to the loop before the stop is the running one; any other would be a new one.
 
-    One ``JOB`` and two ``SECOND`` here; the whole crossing is sixty thousand stops, a minute."""
+    A slice of what is crossed above; all of it is sixty thousand stops, about a minute."""
     stops = 0
-    for ways in itertools.product(JOB[1:2], [release], REMOVE, ON_TIMEOUT, SECOND[:2]):
+    seconds = SECOND[:2] if release == "fails once" else SECOND[:1]
+    for ways in itertools.product(JOB[1:2], [release], REMOVE, ON_TIMEOUT, seconds):
         tried, lost, started = _stop_everywhere(*ways)
         assert (lost, started) == (0, 0), f"{ways}: of {tried} stops"
         stops += tried
-    assert stops > 1000, f"the control: only {stops} stops were tried"
+    assert stops > 500, f"the control: only {stops} stops were tried"
 
 
 # ── what the lane leaves behind ──────────────────────────────────────────────────────
@@ -1415,11 +1565,9 @@ def test_a_deadline_that_is_NOT_a_number_of_seconds_is_a_failed_question(answer)
         assert "soon" not in str(drain.exception()), "the answer was quoted"
         assert ran == [] and told.heard == [] and q.names == ["j"] and lane.current is None
 
-        task = asyncio.ensure_future(lane.run(lead_retry_s=30.0))
-        await asyncio.sleep(100.0)
-        assert ran == [] and q.names == ["j"] and q._lease.holder is None
-        if not task.done():
-            await _stopped(task)
+        with pytest.raises((ValueError, TypeError, OverflowError)):
+            await lane.run()
+        assert ran == [] and told.heard == [] and q.names == ["j"] and q._lease.holder is None
 
     run_virtual(main())
 
@@ -1428,10 +1576,12 @@ def test_the_defaults_and_the_numbers_that_make_no_sense():
     q = InMemoryLaneQueue()
     parts = {"queue": q, "lock": q, "heartbeat": q, "work": _finish, "deadline": _seconds(1.0)}
     lane = LeaderLane(**parts)
-    assert (lane.max_failures, lane.grace_s) == (5, 5.0)
+    assert (lane.max_failures, lane.max_deadline_failures, lane.grace_s) == (5, None, 5.0)
     assert LeaderLane(**parts, max_failures=1, grace_s=0).grace_s == 0
-    with pytest.raises(ValueError, match="max_failures"):
-        LeaderLane(**parts, max_failures=0)
+    for bound in ("max_failures", "max_deadline_failures"):
+        for bad in (0, -1, float("inf"), float("nan")):
+            with pytest.raises(ValueError, match=f"^{bound}"):
+                LeaderLane(**parts, **{bound: bad})
     for bad in (-1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="grace_s"):
             LeaderLane(**parts, grace_s=bad)

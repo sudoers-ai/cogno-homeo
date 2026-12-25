@@ -87,8 +87,9 @@ that hung without dying shows as a stale beat over waiting jobs (`cogno_homeo.la
 and **a deadline per job that gives the lane UP** — the overrun job is cancelled without being
 awaited, its row removed, the host undoes, the lock is released and this lane waits before asking
 again, so a hung leader cannot keep the lane. When something the lane depends on fails, the row
-stays and the lane tries again after `lead_retry_s`; only a row that cannot start five times in a
-row is dropped, and reported. The durable adapter (a table, a session advisory lock, a beat
+stays: the lane tries again after `lead_retry_s` or `run()` ends with the error, and no job is lost
+to an outage. Only a row that `parse` cannot read five times in a row is dropped, logged and
+reported. The durable adapter (a table, a session advisory lock, a beat
 row) is the host's, like the breaker's shared `StateStore`; `InMemoryLaneQueue` + `Lease` are
 the in-process double. See [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md) §6.
 

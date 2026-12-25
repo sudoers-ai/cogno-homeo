@@ -28,8 +28,9 @@ reportado pelo seam estruturado **`MetricsSink`** — não pelo `logging`. O hos
 pluga seu backend (Loki/Datadog/Prometheus) no `MetricsSink` e recebe esses
 eventos como métricas. O `logging` aqui é **só DEBUG humano** (rastrear uma
 tentativa individual durante desenvolvimento); não há WARNING/INFO duplicando o
-que o `MetricsSink` já entrega. (A exceção é `cogno_homeo.loop_beats`, abaixo, que
-escreve WARNING/ERROR porque é a sua única saída — não tem um seam equivalente.)
+que o `MetricsSink` já entrega. (As exceções são `cogno_homeo.loop_beats`, abaixo, que
+escreve WARNING/ERROR porque é a sua única saída — não tem um seam equivalente — e uma
+linha do `LeaderLane`, a de um job descartado.)
 
 O `LeaderLane` (`cogno_homeo.lane`) segue a mesma regra: o que é operacional — um
 job que levantou, um prazo que passou, uma batida que falhou — chega ao host pelos
@@ -37,9 +38,21 @@ callbacks `on_error` / `on_timeout` / `on_retry` / `on_beat_error`, e é o host 
 decide o nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG:
 `event=lane_job_failed` (um job que levantou ou terminou cancelado),
 `event=lane_job_not_started` (uma linha da fila que não chegou a job, com
-`reason=parse_failed` ou `reason=deadline_failed`), `event=lane_retry` (algo de que
-a lane depende falhou e será tentado de novo, com `step=` o passo),
-`event=lane_job_timeout` e `event=lane_beat_failed`.
+`reason=parse_failed`), `event=lane_retry` (algo de que a lane depende falhou e será
+tentado de novo, com `step=` o passo), `event=lane_job_timeout` e
+`event=lane_beat_failed`.
+
+Há **uma** linha acima de DEBUG, que a própria lane escreve, com ou sem `on_error`:
+
+- **evento:** `event=lane_job_dropped` — uma linha da fila em que o `parse` falhou
+  `max_failures` vezes seguidas foi descartada;
+- **campos:** `job=<resumo do id>` (os 12 primeiros dígitos hexadecimais do SHA-256 do
+  `id` como texto), `failures=<n>`, `error=<tipo da exceção>`;
+- **nível:** WARNING. Descartar é decisão da lane, e um host que não ligou o `on_error`
+  perderia a linha em silêncio;
+- **privacidade:** nunca a linha da fila nem o texto da exceção. O resumo serve para
+  achar a linha a partir do `id`; não é segredo, porque um `id` curto se acha por
+  tentativa.
 
 ## Nenhuma linha leva o texto de uma exceção
 
@@ -55,9 +68,9 @@ do `asyncio`.
 
 ## Exceção: `cogno_homeo.loop_beats`
 
-O notebook `LoopBeats` (`cogno_homeo.loop_beats`) é a única parte desta lib que
-escreve **WARNING/ERROR** diretamente. Ele não tem um seam estruturado equivalente
-ao `MetricsSink`: o seu único produto, além do estado que o host lê por
+O notebook `LoopBeats` (`cogno_homeo.loop_beats`) é, com a linha `lane_job_dropped`
+acima, a única parte desta lib que escreve **WARNING/ERROR** diretamente. Ele não tem
+um seam estruturado equivalente ao `MetricsSink`: o seu único produto, além do estado que o host lê por
 `snapshot()`/`states()`, é essa linha de log. Pelo método `LoopBeats.tick(...)`:
 
 - **evento:** `event=loop_tick_failed` — um tick de um loop levantou;

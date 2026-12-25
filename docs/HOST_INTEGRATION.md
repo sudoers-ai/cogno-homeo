@@ -201,6 +201,7 @@ lane = LeaderLane(
     on_beat_error=...,                         # a beat that failed (a stale lane, not a crash)
     housekeeping=sweep, beat_s=10.0,           # optional: the leader's periodic chores
     max_failures=5, grace_s=5.0,               # optional: when it gives up / how long it waits
+    max_deadline_failures=None,                # optional: the same for `deadline` (None = at once)
 )
 await lane.run(poll_s=2.0, lead_retry_s=30.0, housekeeping_s=300.0)
 ```
@@ -233,10 +234,9 @@ without a result, other than an overrun (`on_timeout`) or a stop (below):
 | --- | --- | --- |
 | `work` raised | the job | the exception |
 | the job ended cancelled (by itself, or by something it awaited) | the job | a `CancelledError` |
-| `deadline(job)` raised, `max_failures` times in a row | the job | `JobNotStarted`, `reason="deadline_failed"` |
 | `parse(row)` raised, `max_failures` times in a row | the **raw row** — there is no job | `JobNotStarted`, `reason="parse_failed"` |
 
-In all four the row is already out of the queue and nothing keeps it: the hook is where a host
+In all three the row is already out of the queue and nothing keeps it: the hook is where a host
 stores it or pushes it again, and where it must be ready for a row instead of its own job type. For
 a `JobNotStarted` the original exception is `exc.__cause__`, and `str(exc)` names its class and
 never its text. A hook that raises ends `run()`, with the row already out, and a process that dies
@@ -247,28 +247,45 @@ therefore `exc_info=True` — were written by third parties and may quote a docu
 a person's data. Log the job's id and `type(exc).__name__`.
 
 **When something the lane depends on fails, no job is lost.** An outage is not a bad row, so when
-the lock, the queue, `kinds`, `deadline` or `parse` raises, the row stays, `on_retry(step, exc)` is told (`lead`,
-`peek`, `parse`, `deadline`, `remove` or `release`), the lock is released so that another process
-may try, and the lane asks again after `lead_retry_s`. The `max_failures`-th failure **in a row**
-is the last:
+the lock, the queue, `kinds`, `deadline` or `parse` raises, the row stays, `on_retry(step, exc)` is
+told (`lead`, `peek`, `parse`, `deadline`, `remove` or `release`), the lock is released so that another
+process may try, and the lane asks again after `lead_retry_s`. What decides is how many times **in a
+row** the same thing failed; something else that fails in between starts the count again:
 
-- a **row** that `parse` or `deadline` could not get past is dropped and reported to `on_error`, or
-  it would block the ones behind it for good. A failing lock or queue in between starts its count
-  again;
-- the **lock or the queue** (or `kinds`) ends `run()` with its own exception. A supervisor that rebuilds a connection
-  hears of it after `(max_failures - 1) * lead_retry_s`; to hear at once, raise from `on_retry`.
+| What fails | The last time | What happens then |
+| --- | --- | --- |
+| the lock, the queue or `kinds` | `max_failures` (5) | `run()` ends with that exception. The row stays |
+| `deadline`, by raising or by answering what is not a number of seconds | `max_deadline_failures`, or the first without it | `run()` ends with that exception. The row stays |
+| `parse` | `max_failures` (5) | the row is dropped: a log line, then `on_error` |
 
-The lane cannot tell a bad row from an outage of something only `deadline` reads: one that lasts
-longer than `(max_failures - 1) * lead_retry_s` (two minutes by default) does cost the row in front,
-and one more for each such period. Raise `max_failures`, or answer a default instead of raising.
+The exception that ends `run()` is not told to `on_retry`, since nothing is tried again. A supervisor
+that rebuilds a connection hears of a dead lock or queue after `(max_failures - 1) * lead_retry_s`; to
+hear at once, raise from `on_retry`. **Something has to start `run()` again** after it ends, whatever
+ended it: an outage costs no job, but a lane that nobody restarts drains none.
+
+**`parse` is the only one that costs a row**, so let it read the row and nothing else. A `parse` that
+asks a store loses the row in front to an outage longer than `(max_failures - 1) * lead_retry_s` (two
+minutes by default), and one more for each such period.
+
+The line of a dropped row is the one thing the lane logs above DEBUG:
+`event=lane_job_dropped job=<digest> failures=5 error=<class>`, a WARNING. The digest is the first 12
+hexadecimal digits of the SHA-256 of the row's `id` as text, so whoever has the `id` can find its line. It is
+no secret: a short `id` can be found by trying them all.
+
+**The cost: a row whose deadline can never be told blocks the lane.** It stays the oldest, so nothing
+behind it runs and every `run()` ends with the same error, cycle after cycle, until somebody mends or
+removes it. Putting it at the end of the queue would take an operation the `JobQueue` port does not
+have. Until it does, let `parse` refuse such a row: it is then dropped at the fifth failure, and
+`on_error`, which gets the raw row, may push it again, behind the others. To find the row, let `deadline`
+raise an exception that carries the job's `id` as an attribute: `run()` raises it as it is.
 
 A removal that fails after a job ended is asked again with the lock KEPT, so nobody runs that job a
 second time, and the hook is told once the row is gone. If the row outlasts `max_failures`, or the
 lock is lost meanwhile, the hook is told all the same and the job will run again: make jobs safe to
 repeat. The same goes for a process that dies during a job.
 
-`drain_one()` by hand does none of this. It raises what broke, every time, and never drops a row
-that could not start: with no wait between the tries their number would prove nothing.
+`drain_one()` by hand does none of this. It raises what broke, every time, and never drops a row:
+with no wait between the tries their number would prove nothing.
 
 **What a stop loses.** Cancelling `run()` cancels the running job and waits for it, up to `grace_s`,
 before the lock is released:

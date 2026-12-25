@@ -126,9 +126,12 @@ async def _lane() -> list[BaseException]:
         task.cancel()
         await asyncio.wait({task})
 
-    await drain("parse", "deadline", "raises", "hangs")
-    await drain("parse", "deadline", on_error=lambda _job, exc: reported.append(exc))
-    assert [type(exc) for exc in reported] == [JobNotStarted] * 2
+    await drain("parse", "raises", "hangs")
+    await drain("parse", on_error=lambda _job, exc: reported.append(exc))
+    assert [type(exc) for exc in reported] == [JobNotStarted]
+    await q.push(name="deadline")
+    with pytest.raises(Quoting):                             # the caller's own, as documented
+        await LeaderLane(**callbacks, max_deadline_failures=2).run(lead_retry_s=0)
     return reported
 
 
@@ -184,8 +187,8 @@ def test_the_run_check_sees_a_planted_leak(caplog):
 
 _LEVELS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
 _AS_TEXT = {"str", "repr", "ascii", "format"}
-#: Attributes of an exception that are not somebody else's text: ``JobNotStarted.reason`` is one
-#: of two codes of this package.
+#: Attributes of an exception that are not somebody else's text: ``JobNotStarted.reason`` is a
+#: code of this package.
 _CODES = {"reason", "__name__"}
 
 

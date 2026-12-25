@@ -113,16 +113,21 @@ async def _lane() -> list[BaseException]:
     q = BrokenBeat()
     callbacks = {"queue": q, "lock": q, "heartbeat": q, "work": work, "name": "p",
                  "parse": breaks_on("parse", dict), "deadline": breaks_on("deadline", seconds)}
-    names = ("parse", "deadline", "raises", "hangs")
-    for name in names:
-        await q.push(name=name)
-    for _ in names:
-        assert await LeaderLane(**callbacks).drain_one()     # the default hooks log
-    for name in names[:2]:
-        await q.push(name=name)
-        assert await LeaderLane(**callbacks, on_error=lambda _job, exc: reported.append(exc)
-                                ).drain_one()
-    await LeaderLane(**callbacks).beat("")
+
+    async def drain(*names, **hooks):
+        for name in names:
+            await q.push(name=name)
+        # Two tries each, no wait between them; the default hooks log.
+        lane = LeaderLane(**callbacks, max_failures=2, **hooks)
+        task = asyncio.ensure_future(lane.run(poll_s=0.001, lead_retry_s=0))
+        while await q.size():
+            assert not task.done()
+            await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.wait({task})
+
+    await drain("parse", "deadline", "raises", "hangs")
+    await drain("parse", "deadline", on_error=lambda _job, exc: reported.append(exc))
     assert [type(exc) for exc in reported] == [JobNotStarted] * 2
     return reported
 

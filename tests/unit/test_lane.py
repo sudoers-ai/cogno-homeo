@@ -5,8 +5,6 @@ prevents, and a control that PRODUCES that failure wherever one can be produced:
 * ONE leader drains, one job at a time, the oldest runnable first;
 * a push that repeats a waiting job is one job;
 * a job that raises is reported and removed, and the lane goes on;
-* a row on which ``parse`` or ``deadline`` raises is reported and removed ONCE, and the
-  rows behind it run;
 * a job that ends CANCELLED is that job's failure; only the lane's own cancellation
   ends the lane;
 * a HUNG job is cancelled without being awaited, the host undoes, the lock is RELEASED
@@ -15,6 +13,9 @@ prevents, and a control that PRODUCES that failure wherever one can be produced:
   jobs is a STALLED lane;
 * housekeeping runs on the leader only, at most once per period;
 * a lane that stops hands the lock back at once.
+
+What it does when something FAILS under it, or when it is stopped in the middle of something, is
+``test_lane_failures.py``.
 """
 
 from __future__ import annotations
@@ -30,7 +31,6 @@ import pytest
 from cogno_homeo import (
     Heartbeat,
     InMemoryLaneQueue,
-    JobNotStarted,
     JobQueue,
     LeaderLane,
     LeadershipLock,
@@ -243,9 +243,7 @@ async def test_parse_hands_the_hosts_OWN_job_to_every_callback():
     assert seen == [("deadline", job), ("work", job), ("result", job)]
 
 
-# ── a row that breaks BEFORE its work starts ─────────────────────────────────────────
-
-QUOTED = "row 7 quoted: zqx-secret"
+# ── the ways a job can fail ──────────────────────────────────────────────────────────
 
 
 class Counting(InMemoryLaneQueue):
@@ -268,93 +266,6 @@ async def _empty_or_ended(q, lane_task):
     emptied = asyncio.ensure_future(q.emptied.wait())
     await asyncio.wait({lane_task, emptied}, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
     emptied.cancel()
-
-
-def _breaking(where, *, error=ValueError):
-    """The lane's callbacks, ``where`` raising on the row named ``bad`` — in the call
-    itself (``*_call``) or in the coroutine it returns — and how often each was asked."""
-    asked: list = []
-
-    def parse(row):
-        asked.append(("parse", row["name"]))
-        if where == "parse" and row["name"] == "bad":
-            raise error(QUOTED)
-        return {"name": row["name"], "parsed": True}
-
-    async def _seconds(job):
-        if where == "deadline" and job["name"] == "bad":
-            raise error(QUOTED)
-        return 5.0
-
-    def deadline(job):
-        asked.append(("deadline", job["name"]))
-        if where == "deadline_call" and job["name"] == "bad":
-            raise error(QUOTED)
-        return _seconds(job)
-
-    return asked, {"parse": parse, "deadline": deadline}
-
-
-@pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
-@pytest.mark.parametrize("where, reason, subject", [
-    ("parse", "parse_failed", {"id": 1, "name": "bad"}),
-    ("deadline", "deadline_failed", {"name": "bad", "parsed": True}),
-    ("deadline_call", "deadline_failed", {"name": "bad", "parsed": True}),
-])
-async def test_a_POISONED_row_is_reported_and_removed_ONCE_and_the_row_behind_it_runs(
-        where, reason, subject, error):
-    q = Counting()
-    await q.push(name="bad")
-    await q.push(name="good")
-    asked, callbacks = _breaking(where, error=error)
-    errors: list = []
-    work = Recorder()
-    lane = _lane(q, work, on_error=lambda job, exc: errors.append((job, exc)), **callbacks)
-    task = asyncio.ensure_future(lane.run(poll_s=60.0, lead_retry_s=60.0))
-    try:
-        await _empty_or_ended(q, task)
-        assert not task.done(), "the row stopped the lane"
-    finally:
-        await _stop(task)
-    assert work.ran == ["good"] and len(work.tasks) == 1, "a row that broke was worked on"
-    [(job, exc)] = errors
-    assert job == subject, "a row with no job is reported as the raw row"
-    assert isinstance(exc, JobNotStarted) and exc.reason == reason
-    assert type(exc.__cause__) is error
-    assert str(exc) == f"reason={reason} error={error.__name__}", "the cause's text was quoted"
-    assert asked.count(("parse", "bad")) == 1, "a row is tried once"
-    assert q.removed == [1, 2] and await q.size() == 0
-
-
-@pytest.mark.parametrize("where", ["parse", "deadline"])
-async def test_a_poisoned_row_leaves_even_when_the_hook_RAISES_and_drain_one_saw_a_row(where):
-    q = Counting()
-    await q.push(name="bad")
-    await q.push(name="bad")
-    _, callbacks = _breaking(where)
-
-    def broken_hook(_job, _exc):
-        raise LookupError("the hook expected a job")
-
-    with pytest.raises(LookupError):
-        await _lane(q, Recorder(), on_error=broken_hook, **callbacks).drain_one()
-    assert q.removed == [1], "a hook that raised left the row in front of the queue"
-    lane = _lane(q, Recorder(), **callbacks)
-    assert await lane.drain_one() is True, "a row that broke is still a row that was there"
-    assert lane.current is None and q.removed == [1, 2]
-    assert await lane.drain_one() is False
-
-
-async def test_the_default_report_of_a_poisoned_row_names_reason_and_class_only(caplog):
-    for where, reason in (("parse", "parse_failed"), ("deadline", "deadline_failed")):
-        q = InMemoryLaneQueue()
-        await q.push(name="bad")
-        caplog.clear()
-        with caplog.at_level(logging.DEBUG, logger="cogno_homeo.lane"):
-            assert await _lane(q, Recorder(), **_breaking(where)[1]).drain_one()
-        [record] = [r for r in caplog.records if r.name == "cogno_homeo.lane"]
-        assert record.getMessage() == f"event=lane_job_not_started reason={reason} error=ValueError"
-        assert record.levelno == logging.DEBUG
 
 
 async def test_a_work_that_raises_BEFORE_it_returns_its_awaitable_is_a_job_that_raised():

@@ -197,53 +197,99 @@ lane = LeaderLane(
     kinds=runnable_kinds,                      # optional: which kinds may run NOW (None = any)
     on_result=..., on_error=...,               # a job that finished / failed
     on_timeout=mark_interrupted,               # async: undo an overrun job, BEFORE the release
+    on_retry=...,                              # something the lane needs failed; it tries again
     on_beat_error=...,                         # a beat that failed (a stale lane, not a crash)
     housekeeping=sweep, beat_s=10.0,           # optional: the leader's periodic chores
+    max_failures=5, grace_s=5.0,               # optional: when it gives up / how long it waits
 )
 await lane.run(poll_s=2.0, lead_retry_s=30.0, housekeeping_s=300.0)
 ```
 
-**The four guarantees** (each pinned in `tests/unit/test_lane.py`):
+**The four guarantees** (each pinned in `tests/unit/test_lane.py` and `test_lane_failures.py`):
 
 1. **One leader.** Only the holder of the `LeadershipLock` drains. `lead()` takes the lock when
    nobody holds it and CONFIRMS it when this holder already does — a holder whose lock was lost
    behind its back (with its connection, say) must answer `False`, never a remembered `True`.
 2. **One job at a time, oldest first,** removed once it was TRIED — the job succeeded, raised,
-   ended cancelled or timed out, or the row could not become a job at all. A row is tried once; to
-   retry, push it again. `kinds()` holds some kinds back (a budget that ran
-   out) without dropping them.
+   ended cancelled or timed out — and removed BEFORE any hook hears of it. A job is tried once; to
+   retry, push it again: from `on_error` or `on_timeout` works, also under a UNIQUE key. `kinds()`
+   holds some kinds back (a budget that ran out) without dropping them.
 3. **A visible heartbeat.** The leader beats every loop and every `beat_s` during a job, naming
    the job. `stalled(queued=..., beat_age_s=..., stale_after_s=...)` is the predicate for a health
    page: jobs waiting under a missing or stale beat — a leader that hung WITHOUT dying and still
    holds its lock, which a lock alone can never reveal. An empty queue is never stalled.
 4. **A deadline per job that gives the lane UP.** The overrun job is cancelled WITHOUT being
    awaited (a driver that ignores the cancel would otherwise hold the lane exactly as long as it
-   hangs), `on_timeout` runs, and the lock is released — also when `on_timeout` raises. `run()`
-   then waits `lead_retry_s` before asking again, so another process takes over.
+   hangs), its row is removed, `on_timeout` runs, and the lock is released — also when `on_timeout`
+   raises. The row goes before the lock so that the next leader cannot start the same job beside
+   one that may still be alive. If the queue takes longer than `grace_s` (or refuses) to remove it,
+   the lock goes all the same, and then that job may be tried again. `run()` then waits
+   `lead_retry_s` before asking again, so another process takes over.
 
-**What `on_error` receives.** `on_error(job, exc)` is the one hook for every failure that is not
-an overrun:
+**What `on_error` receives.** `on_error(job, exc)` is the one hook for every job that is over
+without a result, other than an overrun (`on_timeout`) or a stop (below):
 
 | What happened | first argument | `exc` |
 | --- | --- | --- |
 | `work` raised | the job | the exception |
 | the job ended cancelled (by itself, or by something it awaited) | the job | a `CancelledError` |
-| `deadline(job)` raised | the job | `JobNotStarted`, `reason="deadline_failed"` |
-| `parse(row)` raised | the **raw row** — there is no job | `JobNotStarted`, `reason="parse_failed"` |
+| `deadline(job)` raised, `max_failures` times in a row | the job | `JobNotStarted`, `reason="deadline_failed"` |
+| `parse(row)` raised, `max_failures` times in a row | the **raw row** — there is no job | `JobNotStarted`, `reason="parse_failed"` |
 
-In all four the row leaves the queue, once, and the lane goes on to the next. A row that breaks is
-not kept anywhere: the hook is where a host stores it or pushes it again, and where it must be ready
-for a row instead of its own job type. It also means that a `deadline` that reads a store should
-absorb a passing outage itself (answer a default) — raising takes the job out of the queue. The
-original exception is `exc.__cause__`; `str(exc)` names its class and never its text. A hook that
-raises ends `run()`, with the row already out.
+In all four the row is already out of the queue and nothing keeps it: the hook is where a host
+stores it or pushes it again, and where it must be ready for a row instead of its own job type. For
+a `JobNotStarted` the original exception is `exc.__cause__`, and `str(exc)` names its class and
+never its text. A hook that raises ends `run()`, with the row already out, and a process that dies
+inside a hook does not find the row there afterwards.
 
-Only a cancellation of the lane itself ends it. If it arrives while the lane is still asking a job's
-`deadline`, that job was never tried and its row stays for the next leader.
+**Do not log what the hooks receive.** The raw row, and any `exc` — its text, its `__cause__`, and
+therefore `exc_info=True` — were written by third parties and may quote a document, a credential or
+a person's data. Log the job's id and `type(exc).__name__`.
 
-`run()` releases the lock on its way out, cancellation included, so the next process does not
-wait for this one's connection to time out. A `housekeeping` that raises ends `run()` (and
-releases the lock) — it owns its errors.
+**When something the lane depends on fails, no job is lost.** An outage is not a bad row, so when
+the lock, the queue, `kinds`, `deadline` or `parse` raises, the row stays, `on_retry(step, exc)` is told (`lead`,
+`peek`, `parse`, `deadline`, `remove` or `release`), the lock is released so that another process
+may try, and the lane asks again after `lead_retry_s`. The `max_failures`-th failure **in a row**
+is the last:
+
+- a **row** that `parse` or `deadline` could not get past is dropped and reported to `on_error`, or
+  it would block the ones behind it for good. A failing lock or queue in between starts its count
+  again;
+- the **lock or the queue** (or `kinds`) ends `run()` with its own exception. A supervisor that rebuilds a connection
+  hears of it after `(max_failures - 1) * lead_retry_s`; to hear at once, raise from `on_retry`.
+
+The lane cannot tell a bad row from an outage of something only `deadline` reads: one that lasts
+longer than `(max_failures - 1) * lead_retry_s` (two minutes by default) does cost the row in front,
+and one more for each such period. Raise `max_failures`, or answer a default instead of raising.
+
+A removal that fails after a job ended is asked again with the lock KEPT, so nobody runs that job a
+second time, and the hook is told once the row is gone. If the row outlasts `max_failures`, or the
+lock is lost meanwhile, the hook is told all the same and the job will run again: make jobs safe to
+repeat. The same goes for a process that dies during a job.
+
+`drain_one()` by hand does none of this. It raises what broke, every time, and never drops a row
+that could not start: with no wait between the tries their number would prove nothing.
+
+**What a stop loses.** Cancelling `run()` cancels the running job and waits for it, up to `grace_s`,
+before the lock is released:
+
+- the running job is over: its row is removed and **no hook is told**. That job is what a stop
+  loses. A `work` that must survive one catches its `CancelledError`, records what it needs within
+  `grace_s`, and either returns or raises — a job that ends by itself is told as always;
+- a job that ignores the cancel is left behind after `grace_s` and may still be running when the
+  next leader starts another; whatever it raises later is not reported;
+- a job whose `deadline` was still being asked, and every row that was waiting, stay in the queue;
+- if the queue refuses the removal, the row stays and the job is tried again.
+
+When the event loop itself shuts down it cancels every task, the lane's and the job's, so `work` may
+see two cancellations: do first what the second one must not cut short.
+
+Only a cancellation of the lane itself ends it, never a job that ended cancelled. A second
+cancellation cuts the grace short.
+
+`run()` releases the lock on its way out, so the next process does not wait for this one's
+connection to time out. A `housekeeping` that raises ends `run()` (and releases the lock) — it owns
+its errors.
 
 **The ports are the host's, and so is the durable adapter** — the same boundary as the breaker's
 `StateStore` (§4): the kernel stays pure. A Postgres adapter, for instance, is a table of rows

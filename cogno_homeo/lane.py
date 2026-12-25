@@ -16,19 +16,24 @@ The kernel owns the loop and four guarantees; the host owns what a job is and do
    next one to ask takes over, continuing from the queue.
 2. **One job at a time, in order.** The oldest runnable row first (the queue's own
    order), removed once it was TRIED — the job succeeded, raised, ended cancelled or
-   timed out, or the row could not become a job at all (``parse`` or ``deadline``
-   raised on it). A row is tried once, so one that always breaks never stands in front
-   of the rows behind it; a host that wants another try pushes it again.
+   timed out — and removed BEFORE the host is told, so a hook that pushes the job again
+   is not refused by the row it came from. A job is tried once; a host that wants
+   another try pushes it again.
 3. **A visible heartbeat.** The leader beats on every loop and every ``beat_s``
    while a job runs, naming the job. A lane that stopped — a leader hung without
    dying, still holding its lock — shows as a STALE beat over waiting jobs
    (:func:`stalled`), never as silence.
 4. **A deadline per job that gives the lane UP.** A job past its deadline is
    cancelled WITHOUT being awaited (a driver that ignores the cancel would otherwise
-   hold the lane exactly as long as it hangs), the host's ``on_timeout`` runs, and the
-   lock is RELEASED — also when ``on_timeout`` raises. The lane then waits
-   ``lead_retry_s`` before asking again, so another process can take over: a hung
+   hold the lane exactly as long as it hangs), its row is removed, the host's
+   ``on_timeout`` runs, and the lock is RELEASED — also when ``on_timeout`` raises, and
+   also when the queue takes longer than ``grace_s`` to remove the row. The lane then
+   waits ``lead_retry_s`` before asking again, so another process can take over: a hung
    leader cannot retain leadership.
+
+A failure of what the lane DEPENDS on is not a job's failure. When a port raises, or
+``deadline`` or ``parse`` does, no work was done: the row stays, the lane waits
+``lead_retry_s`` and tries again. :meth:`LeaderLane.run` has the numbers.
 
 What the kernel does NOT know: what a row means, how long a job deserves, which
 kinds may run now, what a timeout must undo, where the queue lives. Those are
@@ -37,7 +42,7 @@ beat (say a table, a session advisory lock and a row) are the host's adapter beh
 the three Protocols below — the way the breaker's shared ``StateStore`` is.
 
 Operational events reach the host through callbacks (``on_error``, ``on_timeout``,
-``on_beat_error``) — the ``MetricsSink`` convention of this kernel: this module's own
+``on_retry``, ``on_beat_error``) — the ``MetricsSink`` convention of this kernel: this module's own
 ``logging`` is DEBUG only.
 """
 
@@ -46,14 +51,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import socket
 import time
+from dataclasses import dataclass
+from functools import partial
 from typing import (
     Any,
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Mapping,
     Optional,
     Protocol,
@@ -91,7 +100,8 @@ class JobQueue(Protocol):
 
     A row is a ``Mapping`` that carries the queue's own ``id`` (and a ``kind`` when
     kinds are filtered). ``peek`` returns the OLDEST row whose kind is in ``kinds``
-    (any kind when ``None``) without taking it; ``remove`` drops it once it ran.
+    (any kind when ``None``) without taking it; ``remove`` drops it once it ran, and
+    removing a row that is already gone is a no-op. The lane tells rows apart by ``id``.
     Pushing is the producers' business and not part of this port."""
 
     async def peek(
@@ -125,12 +135,12 @@ def process_name() -> str:
 
 
 class JobNotStarted(Exception):
-    """What ``on_error`` receives for a row whose work never started, because a callback
-    that runs BEFORE the work failed on it.
+    """What ``on_error`` receives for a row that was removed without its work starting,
+    because a callback that runs BEFORE the work failed on it time after time.
 
     ``reason`` is ``"parse_failed"`` (there is no job, so the hook's first argument is
     the RAW ROW) or ``"deadline_failed"`` (the first argument is the parsed job). The
-    callback's own exception is ``__cause__``; this one's text carries its class and
+    callback's last exception is ``__cause__``; this one's text carries its class and
     never its text, which somebody else wrote and may quote the row."""
 
     def __init__(self, reason: str, cause: BaseException) -> None:
@@ -139,10 +149,55 @@ class JobNotStarted(Exception):
         self.__cause__ = cause
 
 
-async def _calling(fn: Callable[[Any], Awaitable[T]], job: Any) -> T:
-    """``fn(job)`` as a coroutine, so a callable that raises BEFORE it returns its
+class _Failed(Exception):
+    """Internal: ``step`` failed with ``cause`` and the lane may try it again. It never
+    reaches a host, which is given the cause itself."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__(step)
+        self.step = step
+
+    @property
+    def cause(self) -> BaseException:
+        return self.__cause__ or self
+
+
+@dataclass(frozen=True)
+class _Tried:
+    """A row the lane is done with that may still be in the queue, and how to tell the host."""
+
+    row_id: Any
+    tell: Callable[[], None]
+
+
+class _Strikes:
+    """How many times in a row the same row could not start."""
+
+    def __init__(self) -> None:
+        self.row_id: Any = None
+        self.count = 0
+
+    def add(self, row_id: Any) -> int:
+        self.count = self.count + 1 if row_id == self.row_id else 1
+        self.row_id = row_id
+        return self.count
+
+    def forget(self) -> None:
+        self.count = 0
+
+
+async def _calling(fn: Callable[..., Awaitable[T]], *args: Any) -> T:
+    """``fn(*args)`` as a coroutine, so a callable that raises BEFORE it returns its
     awaitable fails like one that raises while it runs."""
-    return await fn(job)
+    return await fn(*args)
+
+
+async def _asking(step: str, fn: Callable[..., Awaitable[T]], *args: Any) -> T:
+    """A call to a port, whose failure is the ``step``'s and nobody's job."""
+    try:
+        return await fn(*args)
+    except Exception as exc:
+        raise _Failed(step) from exc
 
 
 def _failure(task: asyncio.Future[Any]) -> Optional[BaseException]:
@@ -151,6 +206,14 @@ def _failure(task: asyncio.Future[Any]) -> Optional[BaseException]:
     if task.cancelled():
         return asyncio.CancelledError()
     return task.exception()
+
+
+def _spawn(coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """``coro`` in a task whose failure is always looked at. The lane may be gone when the
+    task fails, and asyncio logs an exception nobody retrieved WITH its text."""
+    task = asyncio.ensure_future(coro)
+    task.add_done_callback(_failure)
+    return task
 
 
 def _as_is(row: Mapping[str, Any]) -> Any:
@@ -177,6 +240,10 @@ def _debug_error(_job: Any, exc: BaseException) -> None:
         logger.debug("event=lane_job_failed error=%s", type(exc).__name__)
 
 
+def _debug_retry(step: str, exc: BaseException) -> None:
+    logger.debug("event=lane_retry step=%s error=%s", step, type(exc).__name__)
+
+
 async def _nothing_to_undo(_job: Any, deadline_s: float) -> None:
     logger.debug("event=lane_job_timeout deadline_s=%.3f", deadline_s)
 
@@ -194,6 +261,7 @@ class LeaderLane:
 
     * ``work(job)`` does ONE job; ``deadline(job)`` says how many seconds it may take,
       asked before it starts (the host knows what a job weighs; the kernel does not).
+      ``work`` is cancelled when it overruns, and when the lane is stopped.
     * ``parse(row)`` turns a queue row into the host's own job (the row itself by
       default) — every other callback receives that job.
     * ``label(job)`` names the running job on the beat.
@@ -202,17 +270,31 @@ class LeaderLane:
     * ``on_result(job, result)`` / ``on_error(job, exc)`` receive a job that finished
       or failed — a job's own failure never stops the lane. A job that ended CANCELLED
       failed (``exc`` is a ``CancelledError``): only a cancellation of the lane itself
-      stops the lane. A row on which ``parse`` or ``deadline`` raised is reported here
-      too, as a :class:`JobNotStarted`, and removed like any other failure — so a
-      ``deadline`` that reads a store should absorb a passing outage itself.
-    * ``on_timeout(job, deadline_s)`` runs after an overrun job was cancelled and
-      BEFORE the lock is released — the place to mark the job's work as interrupted.
+      stops the lane. A row that could not start ``max_failures`` times in a row is
+      reported here too, as a :class:`JobNotStarted`. The row is out of the queue by then.
+    * ``on_timeout(job, deadline_s)`` runs after an overrun job was cancelled and its row
+      removed, and BEFORE the lock is released — the place to mark the job's work as
+      interrupted.
+    * ``on_retry(step, exc)`` receives what failed and will be tried again after
+      ``lead_retry_s``: ``step`` is ``"lead"``, ``"peek"``, ``"parse"``, ``"deadline"``,
+      ``"remove"`` or ``"release"``. Only :meth:`run` retries, so only it calls this.
+      Raising from it ends :meth:`run`, as from any hook: the way to hand a dead
+      connection to a supervisor at the first failure.
     * ``on_beat_error(exc)`` receives a beat that failed: a missed beat shows as a
       stale lane, never as a crash.
     * ``housekeeping()`` runs on the LEADER at most every ``housekeeping_s`` of
       ``clock``. It owns its errors: one that raises ends :meth:`run`, which releases
       the lock on its way out, so another process takes over.
+    * ``max_failures`` is how many times IN A ROW the same thing may fail before the lane
+      stops trying it (5): a row that cannot start is dropped, a port that keeps raising
+      ends :meth:`run`.
+    * ``grace_s`` is how long the lane waits (5 s) for a job it cancelled at a stop, and
+      for an overrun job's row to be removed, before it goes on without them.
     * ``name`` is who leads on the beat (``host:pid`` by default).
+
+    ``exc`` in every hook, and the raw row a :class:`JobNotStarted` comes with, are text
+    somebody else wrote: log the CLASS of the exception, never the row, ``str(exc)`` or
+    ``exc_info``.
     """
 
     def __init__(
@@ -229,12 +311,19 @@ class LeaderLane:
         on_result: Callable[[Any, Any], None] = _ignore_result,
         on_error: Callable[[Any, BaseException], None] = _debug_error,
         on_timeout: Callable[[Any, float], Awaitable[None]] = _nothing_to_undo,
+        on_retry: Callable[[str, BaseException], None] = _debug_retry,
         on_beat_error: Callable[[BaseException], None] = _debug_beat_error,
         housekeeping: Optional[Callable[[], Awaitable[Any]]] = None,
         beat_s: float = 10.0,
+        max_failures: int = 5,
+        grace_s: float = 5.0,
         name: Optional[str] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if max_failures < 1:
+            raise ValueError("max_failures must be >= 1")
+        if not 0 <= grace_s < math.inf:
+            raise ValueError("grace_s must be a finite number of seconds, zero or more")
         self.queue = queue
         self.lock = lock
         self.heartbeat = heartbeat
@@ -246,17 +335,23 @@ class LeaderLane:
         self._on_result = on_result
         self._on_error = on_error
         self._on_timeout = on_timeout
+        self._on_retry = on_retry
         self._on_beat_error = on_beat_error
         self._housekeeping = housekeeping
         self.beat_s = float(beat_s)
+        self.max_failures = max_failures
+        self.grace_s = grace_s
         #: Who leads, as the beat names it — a machine and a process, nothing about a job.
         self.name = name if name is not None else process_name()
         self._clock = clock
         #: The job running right now, if any — for a log line, never a decision.
         self.current: Optional[Any] = None
-        #: Set when a job overran its deadline and the lane was given up; :meth:`run`
-        #: clears it and waits ``lead_retry_s`` before asking for the lock again.
+        #: Set when the lane was given up — a job overran its deadline, or something the lane
+        #: depends on failed; :meth:`run` clears it and waits ``lead_retry_s`` before asking
+        #: for the lock again.
         self.released = False
+        #: A row that was tried and whose removal has not succeeded yet.
+        self._tried: Optional[_Tried] = None
 
     async def run(
         self, *, poll_s: float = 2.0, lead_retry_s: float = 30.0, housekeeping_s: float = 300.0
@@ -270,24 +365,69 @@ class LeaderLane:
         housekeeping runs at once — except in the first ``housekeeping_s`` of that
         clock (on Linux, of the machine's uptime).
 
-        On the way out — cancellation included — the lock is handed back at once, so
-        the next process does not wait for this one's connection to time out."""
+        **When something the lane depends on fails** — the lock, the queue, ``kinds``,
+        ``deadline`` or ``parse`` raises — the row stays: ``on_retry`` is told, the lock is
+        released (another process may fare better) and the lane asks again after
+        ``lead_retry_s``. The ``max_failures``-th time in a row is the last one:
+
+        * a ROW that ``parse`` or ``deadline`` raises on is removed and reported to
+          ``on_error``, and the lane goes on to the next. A lock or a queue that fails in
+          between starts its count again, because the row may not be to blame;
+        * the lock, the queue or ``kinds`` ends :meth:`run` with its own exception.
+
+        A removal that fails after a job ENDED is the one case that keeps the lock while it
+        waits: until the row is gone nobody else may take it and run the job again. (After
+        an overrun the lock goes regardless.) Should the row outlast that too, the host is
+        told of the job as always and the job runs again under the next leader.
+
+        **On the way out** — cancellation included — the running job is cancelled and
+        waited for, up to ``grace_s``, and then the lock is handed back, so the next
+        process neither finds that job still running nor waits for this one's connection
+        to time out. What a stop loses is that ONE job: its row is removed and no hook is
+        told, unless it ended by itself in the meantime. Every other row stays."""
         swept_at = 0.0
+        failures = 0                       # passes in a row that a port broke
+        strikes = _Strikes()
         try:
             while True:
                 if self.released:
                     self.released = False
                     await asyncio.sleep(lead_retry_s)
-                if not await self.lock.lead():
-                    await asyncio.sleep(lead_retry_s)
+                try:
+                    if not await _asking("lead", self.lock.lead):
+                        # Whoever leads now has the row this lane could not remove, if any.
+                        self._report()
+                        failures = 0
+                        await asyncio.sleep(lead_retry_s)
+                        continue
+                    await self.beat("")
+                    if self._housekeeping is not None and self._clock() - swept_at >= housekeeping_s:
+                        swept_at = self._clock()
+                        await self._housekeeping()
+                    if not await self._pass(strikes):
+                        await asyncio.sleep(poll_s)
+                    failures = 0
                     continue
-                await self.beat("")
-                if self._housekeeping is not None and self._clock() - swept_at >= housekeeping_s:
-                    swept_at = self._clock()
-                    await self._housekeeping()
-                if not await self.drain_one():
-                    await asyncio.sleep(poll_s)
+                except _Failed as exc:
+                    failed = exc
+                if failed.step in ("parse", "deadline"):
+                    failures = 0           # the ports answered; `strikes` counts the row's own
+                else:
+                    strikes.forget()
+                    failures += 1
+                    if failures >= self.max_failures:
+                        raise failed.cause
+                self._on_retry(failed.step, failed.cause)
+                if self._tried is not None:
+                    await asyncio.sleep(lead_retry_s)
+                else:
+                    with contextlib.suppress(Exception):
+                        await self.lock.release()
+                    self.released = True
         finally:
+            # Ending already: neither a hook nor a store that fails changes how it ends.
+            with contextlib.suppress(Exception):
+                self._report()
             with contextlib.suppress(Exception):
                 await self.lock.release()
 
@@ -300,7 +440,11 @@ class LeaderLane:
             self._on_beat_error(exc)
 
     async def _beat_while(self, job: Any) -> None:
-        running = self._label(job)
+        try:
+            running = self._label(job)
+        except Exception as exc:  # noqa: BLE001 — a job with no name still beats
+            self._on_beat_error(exc)
+            running = ""
         while True:
             await self.beat(running)
             await asyncio.sleep(self.beat_s)
@@ -310,68 +454,151 @@ class LeaderLane:
         was one. Does NOT ask for the lock — :meth:`run` does; a caller that drains by
         hand is the one that decided it leads.
 
+        It does not retry either: what ``parse``, ``deadline`` or a port raises comes out
+        as it was raised, every time, and a row that could not start stays in the queue."""
+        try:
+            return await self._pass()
+        except _Failed as exc:
+            failed = exc
+        finally:
+            self._report()
+        raise failed.cause
+
+    async def _pass(self, strikes: Optional[_Strikes] = None) -> bool:
+        """One row, or the removal the last pass could not do. ``strikes`` is :meth:`run`'s
+        count; without it a row that cannot start is never dropped.
+
         The host's coroutines run in tasks of their own and are only ever WAITED for:
         ``asyncio.wait`` raises ``CancelledError`` when the lane is cancelled and never
         because the task it waits for was, which is what tells the two apart (on every
         supported Python; ``Task.cancelling`` is 3.11+)."""
-        row = await self.queue.peek(kinds=self._kinds())
+        if self._tried is not None:
+            await self._settle(self._tried)
+            return True
+        row = await _asking("peek", lambda: self.queue.peek(kinds=self._kinds()))
         if row is None:
             return False
+        row_id = row["id"]
         try:
             job = self._parse(row)
-        except (Exception, asyncio.CancelledError) as broken:  # noqa: BLE001 — see _drop
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 — see _not_started
             # ``parse`` is synchronous: a cancellation out of it is its own, not the lane's.
-            await self._drop(row, row, JobNotStarted("parse_failed", broken))
-            return True
-        self.current = job
-        asked = asyncio.ensure_future(_calling(self._deadline, job))
+            broken: BaseException = exc
+        else:
+            self.current = job
+            try:
+                return await self._try(row_id, job, strikes)
+            finally:
+                self.current = None
+        return await self._not_started("parse", row_id, row, broken, strikes)
+
+    async def _try(self, row_id: Any, job: Any, strikes: Optional[_Strikes]) -> bool:
+        asked = _spawn(_calling(self._deadline, job))
         try:
             await asyncio.wait({asked})
         except asyncio.CancelledError:
             # The LANE is stopping and this job was never tried: its row stays.
-            asked.cancel()
-            self.current = None
+            await self._cut(asked)
             raise
         exc = _failure(asked)
         if exc is not None:
-            await self._drop(row, job, JobNotStarted("deadline_failed", exc))
-            return True
+            return await self._not_started("deadline", row_id, job, exc, strikes)
         deadline = asked.result()
-        beat = asyncio.ensure_future(self._beat_while(job))
-        work = asyncio.ensure_future(_calling(self._work, job))
+        beat = _spawn(self._beat_while(job))
+        work = _spawn(_calling(self._work, job))
         try:
-            done, _ = await asyncio.wait({work}, timeout=deadline)
-            if work in done:
-                exc = _failure(work)
-                if exc is not None:
-                    self._on_error(job, exc)
-                else:
-                    self._on_result(job, work.result())
-            else:
-                # HUNG: cancel without awaiting — a driver that ignores the cancel would
-                # hold the lane exactly as long as it hangs — let the host undo, and give
-                # the lane UP whatever the undo did.
-                work.cancel()
+            try:
+                await asyncio.wait({work}, timeout=deadline)
+            except BaseException:          # the lane is stopping, with this job running
+                beat.cancel()
+                await self._stop(row_id, job, work)
+                raise
+            if not work.done():
+                await self._overrun(row_id, job, work, deadline, beat)
+                return True
+        finally:
+            beat.cancel()
+        await self._settle(_Tried(row_id, partial(self._tell, job, work)))
+        return True
+
+    async def _not_started(
+        self, step: str, row_id: Any, subject: Any, exc: BaseException,
+        strikes: Optional[_Strikes],
+    ) -> bool:
+        """A row that cannot start stays for another try, because what broke may be what the
+        callback reads and not the row. Only the ``max_failures``-th failure in a row drops
+        it: left there for good, it would stand in front of every row behind it."""
+        if strikes is None or strikes.add(row_id) < self.max_failures:
+            raise _Failed(step) from exc
+        dropped = JobNotStarted(f"{step}_failed", exc)
+        await self._settle(_Tried(row_id, partial(self._on_error, subject, dropped)))
+        return True
+
+    async def _settle(self, tried: _Tried) -> None:
+        """Take a row the lane is done with OUT of the queue, and only then tell the host: a
+        hook that pushes the job again under a UNIQUE key must not meet the old row."""
+        self._tried = tried
+        await _asking("remove", self.queue.remove, tried.row_id)
+        self._report()
+
+    def _report(self) -> None:
+        """Tell the host about the row in hand, if there is one, exactly once."""
+        tried, self._tried = self._tried, None
+        if tried is not None:
+            tried.tell()
+
+    def _tell(self, job: Any, work: asyncio.Task[Any]) -> None:
+        exc = _failure(work)
+        if exc is not None:
+            self._on_error(job, exc)
+        else:
+            self._on_result(job, work.result())
+
+    async def _cut(self, task: asyncio.Task[Any]) -> None:
+        """Cancel ``task`` and give it ``grace_s`` to unwind; one that ignores the cancel is
+        left behind rather than waited for."""
+        task.cancel()
+        await asyncio.wait({task}, timeout=self.grace_s)
+
+    async def _stop(self, row_id: Any, job: Any, work: asyncio.Task[Any]) -> None:
+        """The lane ends with this job running: end the job first, so whoever leads next does
+        not run beside it, then take its row out. One that ended by itself is still told."""
+        try:
+            await self._cut(work)
+        finally:
+            if work.done() and not work.cancelled():
+                self._tried = _Tried(row_id, partial(self._tell, job, work))
+            with contextlib.suppress(Exception):
+                await self.queue.remove(row_id)
+
+    async def _overrun(
+        self, row_id: Any, job: Any, work: asyncio.Task[Any], deadline: float,
+        beat: asyncio.Task[None],
+    ) -> None:
+        """HUNG: cancel without awaiting — a driver that ignores the cancel would hold the
+        lane exactly as long as it hangs — take the row out, let the host undo, and give the
+        lane UP whatever became of the other two.
+
+        The row goes BEFORE the lock, or the next leader would run this very job beside the
+        one that may still be alive. But a queue that hangs may not hold the lane either:
+        after ``grace_s`` the lock goes, and the removal is waited for without it."""
+        work.cancel()
+        removal = _spawn(_calling(self.queue.remove, row_id))
+        try:
+            try:
+                await asyncio.wait({removal}, timeout=self.grace_s)
+            finally:
                 try:
                     await self._on_timeout(job, deadline)
                 finally:
-                    await self.lock.release()
                     self.released = True
+                    await _asking("release", self.lock.release)
         finally:
-            beat.cancel()
-            self.current = None
-            await self.queue.remove(row["id"])
-        return True
-
-    async def _drop(self, row: Mapping[str, Any], job: Any, exc: JobNotStarted) -> None:
-        """Report a row whose work never started and take it OUT of the queue — also when
-        the hook raises. Left there it would be the oldest row at every peek: the lane
-        would break on it forever and never reach the rows behind it."""
-        try:
-            self._on_error(job, exc)
-        finally:
-            self.current = None
-            await self.queue.remove(row["id"])
+            beat.cancel()                  # it no longer leads, so it no longer beats
+            await asyncio.wait({removal})
+        exc = _failure(removal)
+        if exc is not None:
+            raise _Failed("remove") from exc
 
 
 # ── the in-process double ────────────────────────────────────────────────────────────

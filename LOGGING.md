@@ -33,12 +33,13 @@ escreve WARNING/ERROR porque é a sua única saída — não tem um seam equival
 
 O `LeaderLane` (`cogno_homeo.lane`) segue a mesma regra: o que é operacional — um
 job que levantou, um prazo que passou, uma batida que falhou — chega ao host pelos
-callbacks `on_error` / `on_timeout` / `on_beat_error`, e é o host que decide o
-nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG:
+callbacks `on_error` / `on_timeout` / `on_retry` / `on_beat_error`, e é o host que
+decide o nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG:
 `event=lane_job_failed` (um job que levantou ou terminou cancelado),
 `event=lane_job_not_started` (uma linha da fila que não chegou a job, com
-`reason=parse_failed` ou `reason=deadline_failed`), `event=lane_job_timeout` e
-`event=lane_beat_failed`.
+`reason=parse_failed` ou `reason=deadline_failed`), `event=lane_retry` (algo de que
+a lane depende falhou e será tentado de novo, com `step=` o passo),
+`event=lane_job_timeout` e `event=lane_beat_failed`.
 
 ## Nenhuma linha leva o texto de uma exceção
 
@@ -46,7 +47,11 @@ As exceções que este kernel trata são de quem o chama (o erro HTTP de um prov
 de um driver) e o texto delas pode citar o pedido, uma chave ou um dado pessoal. As
 linhas e as mensagens levantadas aqui levam só a **classe** (`type(exc).__name__`), e
 `tests/unit/test_no_exception_text_in_logs.py` confere o pacote inteiro. O texto chega
-ao host por um só caminho, que não é log: `AttemptRecord.error`, no `MetricsSink`.
+ao host por dois caminhos, que não são log: `AttemptRecord.error`, no `MetricsSink`, e a
+exceção que os callbacks do `LeaderLane` recebem (com a linha crua da fila, quando ela não
+chegou a job). O host que os registra leva só a classe: nem `str(exc)`, nem `exc_info`,
+nem a linha. O que uma tarefa abandonada pela lane levanta depois também não vai ao log
+do `asyncio`.
 
 ## Exceção: `cogno_homeo.loop_beats`
 

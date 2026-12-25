@@ -81,13 +81,14 @@ await lane.run()                                         # drains only while it 
 
 The four guarantees: **one leader** (only the lock's holder drains; a process that dies drops
 its lock and the next one continues from the queue); **one job at a time, oldest first**,
-removed once it was tried — a row that breaks before its work starts is reported and removed
-too, so it never blocks the ones behind it, and a job that ends cancelled is that job's failure,
-not the lane's; **a visible heartbeat** naming the leader and the running job, so a leader
+removed once it was tried and before the host is told, so a hook may push it again — and a job that
+ends cancelled is that job's failure, not the lane's; **a visible heartbeat** naming the leader and the running job, so a leader
 that hung without dying shows as a stale beat over waiting jobs (`cogno_homeo.lane.stalled`);
 and **a deadline per job that gives the lane UP** — the overrun job is cancelled without being
-awaited, the host undoes, the lock is released and this lane waits before asking again, so a
-hung leader cannot keep the lane. The durable adapter (a table, a session advisory lock, a beat
+awaited, its row removed, the host undoes, the lock is released and this lane waits before asking
+again, so a hung leader cannot keep the lane. When something the lane depends on fails, the row
+stays and the lane tries again after `lead_retry_s`; only a row that cannot start five times in a
+row is dropped, and reported. The durable adapter (a table, a session advisory lock, a beat
 row) is the host's, like the breaker's shared `StateStore`; `InMemoryLaneQueue` + `Lease` are
 the in-process double. See [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md) §6.
 

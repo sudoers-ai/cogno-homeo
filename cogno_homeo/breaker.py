@@ -154,7 +154,14 @@ class CircuitBreaker:
     def withdraw(self, key: str) -> None:
         """An admitted call that will never report (its caller was cancelled, say) hands
         its place back: the next caller may be the trial at once. It says nothing about
-        the key's health and is a no-op unless a trial is in flight."""
+        the key's health and is a no-op unless a trial is in flight.
+
+        The limit: state is kept by key, so nothing tells whose place is handed back. A call
+        that outlived its own admission — let through while the key was still closed, or as a
+        trial given up after ``trial_timeout_s`` — and withdraws while ANOTHER call is the
+        trial frees that one's place, and a second trial starts beside it. Each such withdrawal
+        lets in one call at most. The late report of such a call counts for the key in the same
+        way: a success closes it, a failure reopens it for a whole new cooldown."""
         st = self.store.get(key)
         if st.status == BreakerStatus.HALF_OPEN:
             st.opened_at = None

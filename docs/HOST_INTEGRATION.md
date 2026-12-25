@@ -88,6 +88,15 @@ with `admit`, and a caller that got `True` owes the breaker an ending:
 A trial that does none of them — its process died, over a shared store — is given up after
 `trial_timeout_s`, and the next caller becomes the trial.
 
+**"One at a time" holds for calls that end before the next trial starts.** The breaker keeps its state by
+key and cannot tell one call from another. A call let through while the key was still closed, or a trial
+given up after `trial_timeout_s`, may still be running when another call becomes the trial. If the old one is
+then cancelled, its `withdraw` (`resilient_call` makes it) frees the place of the new one, and the next
+caller becomes a second trial beside it: one extra call for each old call that is cancelled. If the old one
+reports instead, that report decides for the key: a success closes it, a failure reopens it. Neither
+happens when a whole call, its retries and their backoff included, ends within both `cooldown_s` and
+`trial_timeout_s`.
+
 **`trial_timeout_s` must exceed the wrapped call's own timeout.** Otherwise a slow trial is taken
 for lost while it still runs, and a second one starts beside it. It is `cooldown_s` by default,
 which is too short for a call that may take longer. Tell the breaker the timeout of ONE attempt and
@@ -261,7 +270,8 @@ row** the same thing failed; something else that fails in between starts the cou
 The exception that ends `run()` is not told to `on_retry`, since nothing is tried again. A supervisor
 that rebuilds a connection hears of a dead lock or queue after `(max_failures - 1) * lead_retry_s`; to
 hear at once, raise from `on_retry`. **Something has to start `run()` again** after it ends, whatever
-ended it: an outage costs no job, but a lane that nobody restarts drains none.
+ended it, and with a pause of its own, because a new `run()` asks for the lock at once: an outage costs
+no job, but a lane that nobody restarts drains none.
 
 **`parse` is the only one that costs a row**, so let it read the row and nothing else. A `parse` that
 asks a store loses the row in front to an outage longer than `(max_failures - 1) * lead_retry_s` (two
@@ -287,8 +297,8 @@ repeat. The same goes for a process that dies during a job.
 `drain_one()` by hand does none of this. It raises what broke, every time, and never drops a row:
 with no wait between the tries their number would prove nothing.
 
-**What a stop loses.** Cancelling `run()` cancels the running job and waits for it, up to `grace_s`,
-before the lock is released:
+**What a stop loses, and what it may do twice.** Cancelling `run()` cancels the running job and waits
+for it, up to `grace_s`, before the lock is released:
 
 - the running job is over: its row is removed and **no hook is told**. That job is what a stop
   loses. A `work` that must survive one catches its `CancelledError`, records what it needs within
@@ -296,13 +306,23 @@ before the lock is released:
 - a job that ignores the cancel is left behind after `grace_s` and may still be running when the
   next leader starts another; whatever it raises later is not reported;
 - a job whose `deadline` was still being asked, and every row that was waiting, stay in the queue;
-- if the queue refuses the removal, the row stays and the job is tried again.
+- if the queue refuses the removal, the row stays and the job is tried again;
+- **a job that had finished may run again.** A stop that arrives while its row is being removed cancels
+  that removal too. The hook is told of the job as always, but the row may still be there for the next
+  leader: make jobs safe to repeat;
+- **an `on_timeout` that is running is cancelled,** and what it had not undone yet stays as it is. One
+  that has not started is still called. Do first what must not be missed, or shield it.
+
+**A stop may take longer than `grace_s`.** That bounds the wait for the running job, or for a `deadline`
+still being asked, and nothing else. A port or a hook that the stop finds at work is cancelled and waited for until it ends; then come the removal of the row,
+an `on_timeout` that was due, and the release of the lock, each for as long as it takes. Give the ports
+timeouts of their own, and whatever stops the process more time than their sum. A second cancellation
+does not wait for what is running.
 
 When the event loop itself shuts down it cancels every task, the lane's and the job's, so `work` may
 see two cancellations: do first what the second one must not cut short.
 
-Only a cancellation of the lane itself ends it, never a job that ended cancelled. A second
-cancellation cuts the grace short.
+Only a cancellation of the lane itself ends it, never a job that ended cancelled.
 
 **A stop always wins.** Whatever fails on the way out — the release of the lock, the removal,
 `on_timeout` — no other job starts and `run()` ends cancelled. A port that answers a cancellation

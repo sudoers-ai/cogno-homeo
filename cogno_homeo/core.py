@@ -117,6 +117,9 @@ async def resilient_call(
             # Nothing above reported: the caller was cancelled, or one of its own callbacks
             # raised. If this was the trial, somebody else may be it now. A store that fails
             # here must not take the place of what is being raised, least of all a cancellation.
+            #
+            # The breaker knows a key and not a call, so this call may hand back a place that is
+            # not its own (see `CircuitBreaker.withdraw`): one more trial, beside the one running.
             if breaker is not None:
                 with contextlib.suppress(Exception):
                     breaker.withdraw(k)

@@ -443,7 +443,9 @@ class LeaderLane:
         waited for, up to ``grace_s``, and then the lock is handed back, so the next
         process neither finds that job still running nor waits for this one's connection
         to time out. What a stop loses is that ONE job: its row is removed and no hook is
-        told, unless it ended by itself in the meantime. Every other row stays.
+        told, unless it ended by itself in the meantime. Every other row stays. A job that HAD
+        ended may run again, if the stop cut the removal of its row; an ``on_timeout`` at work is
+        cut too; and ``grace_s`` bounds none of the ports and hooks, so a stop may take longer.
 
         **A stop always wins.** Whatever a port or a hook raises or answers on the way out, no
         other job starts and :meth:`run` ends cancelled — and it ends so for no other reason but

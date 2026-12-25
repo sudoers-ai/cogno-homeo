@@ -242,6 +242,26 @@ def test_a_trial_that_WITHDRAWS_frees_its_place_at_once_and_changes_nothing_else
     assert cb.is_open("k") is True, "a withdrawal is not a success"
 
 
+@pytest.mark.parametrize("old", ["let through while closed", "a trial given up"])
+def test_LIMIT_an_old_call_that_withdraws_lets_in_ONE_beside_the_trial_it_did_not_know(old):
+    """State is kept by key, so nothing tells whose place comes back. This is what the documents
+    say of it, no less and no more; a key that told calls apart would change this test."""
+    clock = FakeClock()
+    cb = CircuitBreaker(fail_threshold=1, cooldown_s=30.0, trial_timeout_s=60.0, now=clock)
+    if old == "a trial given up":
+        cb.record_failure("k")
+        clock.advance(30.0)
+    assert cb.admit("k") is True                    # the old call, and it will take its time
+    if old == "a trial given up":
+        clock.advance(60.0)
+    else:
+        cb.record_failure("k")                      # somebody else's
+        clock.advance(30.0)
+    assert cb.admit("k") is True and cb.admit("k") is False, "the control: one trial, no other"
+    cb.withdraw("k")                                # the old call is cancelled
+    assert [cb.admit("k") for _ in range(3)] == [True, False, False], "one more, and only one"
+
+
 def test_withdrawing_with_no_trial_in_flight_is_a_no_op():
     clock = FakeClock()
     clock.advance(100.0)

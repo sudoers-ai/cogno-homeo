@@ -1300,6 +1300,30 @@ def test_the_lock_goes_whatever_the_LAST_hook_raises(error):
     run_virtual(main())
 
 
+@pytest.mark.parametrize("ending", ["a port", "a hook", "a stop"])
+def test_a_stop_that_CUTS_the_last_release_does_not_leave_the_lock_held(ending):
+    """The run is ending already, and the stop finds it giving the lock back."""
+    async def main():
+        q = Store(slow={"release": 1.0}, breaks=lambda step: step == "peek" and ending == "a port")
+        await q.push(name="j")
+
+        def on_result(_job, _result):
+            if ending == "a hook":
+                raise LookupError("the hook's own")
+
+        lane = _lane(q, Told(q), on_result=on_result, max_failures=1)
+        task = asyncio.ensure_future(lane.run())
+        await asyncio.sleep(0.5)
+        if ending == "a stop":
+            task.cancel()
+            await asyncio.sleep(0.5)
+        assert q.log[-1] == ("release", None) and q.held, "the control: it is being given back"
+        assert await _stopped(task) == pytest.approx(1.0)
+        assert q._lease.holder is None, "a lane that ended still leads"
+
+    run_virtual(main())
+
+
 @pytest.mark.parametrize("twice", [False, True], ids=["one stop", "two stops"])
 @pytest.mark.parametrize("where", ["lead", "peek", "remove", "beat", "housekeeping", "on_timeout"])
 def test_a_stop_CANCELS_the_call_at_work_and_waits_for_it_beyond_the_grace(where, twice):

@@ -317,7 +317,8 @@ for it, up to `grace_s`, before the lock is released:
 still being asked, and nothing else. A port or a hook that the stop finds at work is cancelled and waited
 for until it ends; then come the removal of the row, an `on_timeout` that was due, and the release of the
 lock, each for as long as it takes. Give the ports timeouts of their own, and whatever stops the process
-more time than their sum. A second cancellation does not wait for what is running.
+more time than their sum. A second cancellation does not wait for what is running. One that cuts the
+release of the lock has the lane ask for that release once more.
 
 When the event loop itself shuts down it cancels every task, the lane's and the job's, so `work` may
 see two cancellations: do first what the second one must not cut short.

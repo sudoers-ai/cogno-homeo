@@ -494,7 +494,11 @@ class LeaderLane:
             # is synchronous, so a cancellation out of it is its own, and the lock still goes.
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 self._report()
-            await _ended(self.lock.release)
+            try:
+                await _ended(self.lock.release)
+            except asyncio.CancelledError:       # a stop cut it, and a lock still held is nobody's
+                await _ended(self.lock.release)
+                raise
 
     async def beat(self, running: str = "") -> None:
         """One beat, naming ``running`` (``""`` between jobs). A failure goes to

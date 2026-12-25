@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — a broken row or a cancelled job no longer stops the lane
+
+### Fixed
+
+- **`LeaderLane`: a row on which `parse` or `deadline` raises leaves the queue.** It used to stay
+  there, the oldest row at every pass, and end the lane each time, so nothing behind it ran. It is
+  now tried once like any other: reported to `on_error` and removed, and the lane goes on. The hook
+  receives the new `JobNotStarted` (`reason` is `parse_failed` or `deadline_failed`, the original
+  exception is `__cause__`) and, when `parse` failed, the raw row instead of a job. Nothing keeps
+  the row, so a `deadline` that reads a store should absorb a passing outage itself. A `work` that
+  raises before returning its awaitable is a job that raised, for the same reason.
+- **`LeaderLane`: a job that ends cancelled is that job's failure.** It used to end the whole lane.
+  It now reaches `on_error` as a `CancelledError`, and only a cancellation of the lane itself ends
+  the lane. One that arrives while a job's `deadline` is being asked leaves the untried row in the
+  queue. To tell the two apart, `deadline` now runs in a task of its own, as `work` already did.
+
+### Added
+
+- `JobNotStarted`, exported at the top level.
+
 ## Unreleased — a liveness notebook for background loops moves here from the reference host (2026-12-10)
 
 ### Added

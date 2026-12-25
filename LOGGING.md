@@ -34,7 +34,11 @@ escreve WARNING/ERROR porque é a sua única saída — não tem um seam equival
 O `LeaderLane` (`cogno_homeo.lane`) segue a mesma regra: o que é operacional — um
 job que levantou, um prazo que passou, uma batida que falhou — chega ao host pelos
 callbacks `on_error` / `on_timeout` / `on_beat_error`, e é o host que decide o
-nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG.
+nível e o nome do evento. Os defaults desses callbacks só escrevem DEBUG:
+`event=lane_job_failed` (um job que levantou ou terminou cancelado),
+`event=lane_job_not_started` (uma linha da fila que não chegou a job, com
+`reason=parse_failed` ou `reason=deadline_failed`), `event=lane_job_timeout` e
+`event=lane_beat_failed`.
 
 ## Exceção: `cogno_homeo.loop_beats`
 

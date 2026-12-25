@@ -38,6 +38,7 @@ from cogno_homeo.core import NoCandidateAvailable, resilient_call
 from cogno_homeo.lane import (
     Heartbeat,
     InMemoryLaneQueue,
+    JobNotStarted,
     JobQueue,
     LeaderLane,
     LeadershipLock,
@@ -62,6 +63,7 @@ __all__ = [
     "LeaderLane",
     "LeadershipLock",
     "JobQueue",
+    "JobNotStarted",
     "Heartbeat",
     "Lease",
     "InMemoryLaneQueue",

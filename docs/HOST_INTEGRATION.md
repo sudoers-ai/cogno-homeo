@@ -126,7 +126,7 @@ lane = LeaderLane(
     parse=Job.from_row,                        # optional: a row → your job type
     label=lambda job: job.item_id,             # optional: names the running job on the beat
     kinds=runnable_kinds,                      # optional: which kinds may run NOW (None = any)
-    on_result=..., on_error=...,               # a job that finished / raised
+    on_result=..., on_error=...,               # a job that finished / failed
     on_timeout=mark_interrupted,               # async: undo an overrun job, BEFORE the release
     on_beat_error=...,                         # a beat that failed (a stale lane, not a crash)
     housekeeping=sweep, beat_s=10.0,           # optional: the leader's periodic chores
@@ -139,8 +139,9 @@ await lane.run(poll_s=2.0, lead_retry_s=30.0, housekeeping_s=300.0)
 1. **One leader.** Only the holder of the `LeadershipLock` drains. `lead()` takes the lock when
    nobody holds it and CONFIRMS it when this holder already does — a holder whose lock was lost
    behind its back (with its connection, say) must answer `False`, never a remembered `True`.
-2. **One job at a time, oldest first,** removed once it RAN — succeeded, raised or timed out. A
-   job is tried once; to retry, push it again. `kinds()` holds some kinds back (a budget that ran
+2. **One job at a time, oldest first,** removed once it was TRIED — the job succeeded, raised,
+   ended cancelled or timed out, or the row could not become a job at all. A row is tried once; to
+   retry, push it again. `kinds()` holds some kinds back (a budget that ran
    out) without dropping them.
 3. **A visible heartbeat.** The leader beats every loop and every `beat_s` during a job, naming
    the job. `stalled(queued=..., beat_age_s=..., stale_after_s=...)` is the predicate for a health
@@ -150,6 +151,26 @@ await lane.run(poll_s=2.0, lead_retry_s=30.0, housekeeping_s=300.0)
    awaited (a driver that ignores the cancel would otherwise hold the lane exactly as long as it
    hangs), `on_timeout` runs, and the lock is released — also when `on_timeout` raises. `run()`
    then waits `lead_retry_s` before asking again, so another process takes over.
+
+**What `on_error` receives.** `on_error(job, exc)` is the one hook for every failure that is not
+an overrun:
+
+| What happened | first argument | `exc` |
+| --- | --- | --- |
+| `work` raised | the job | the exception |
+| the job ended cancelled (by itself, or by something it awaited) | the job | a `CancelledError` |
+| `deadline(job)` raised | the job | `JobNotStarted`, `reason="deadline_failed"` |
+| `parse(row)` raised | the **raw row** — there is no job | `JobNotStarted`, `reason="parse_failed"` |
+
+In all four the row leaves the queue, once, and the lane goes on to the next. A row that breaks is
+not kept anywhere: the hook is where a host stores it or pushes it again, and where it must be ready
+for a row instead of its own job type. It also means that a `deadline` that reads a store should
+absorb a passing outage itself (answer a default) — raising takes the job out of the queue. The
+original exception is `exc.__cause__`; `str(exc)` names its class and never its text. A hook that
+raises ends `run()`, with the row already out.
+
+Only a cancellation of the lane itself ends it. If it arrives while the lane is still asking a job's
+`deadline`, that job was never tried and its row stays for the next leader.
 
 `run()` releases the lock on its way out, cancellation included, so the next process does not
 wait for this one's connection to time out. A `housekeeping` that raises ends `run()` (and

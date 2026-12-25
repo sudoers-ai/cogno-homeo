@@ -294,6 +294,12 @@ second time, and the hook is told once the row is gone. If the row outlasts `max
 lock is lost meanwhile, the hook is told all the same and the job will run again: make jobs safe to
 repeat. The same goes for a process that dies during a job.
 
+**A lock lost during a job lets two processes run it at once.** The lane asks `lead()` between jobs, never
+during one. If the lock goes while a job runs (its connection drops, its lease expires), another process
+takes it, finds the row still in the queue and starts the same job, while the first carries on to its end.
+The lane cannot see it happen. A lock that expires must outlast the longest deadline with room to spare, or be
+renewed by your adapter; where two at once would do harm, let `work` itself check that nobody else is on the job.
+
 `drain_one()` by hand does none of this. It raises what broke, every time, and never drops a row:
 with no wait between the tries their number would prove nothing.
 

@@ -339,12 +339,18 @@ its errors.
 
 **The ports are the host's, and so is the durable adapter** — the same boundary as the breaker's
 `StateStore` (§4): the kernel stays pure. A Postgres adapter, for instance, is a table of rows
-(with a UNIQUE key, so a push that races itself is one job), a **session** advisory lock taken
-with `pg_try_advisory_lock` on a connection kept for as long as it leads (the lock dies with the
+(with an `id` out of a sequence, and a UNIQUE key, so a push that races itself is one job), a
+**session** advisory lock taken with `pg_try_advisory_lock` on a connection kept for as long as it
+leads (the lock dies with the
 connection, which is exactly the "a process that dies drops its lock" guarantee — so `lead()`
 must check that connection is alive before answering `True`), and a one-row beat table.
 `InMemoryLaneQueue` (over a shared `Lease` and a shared `rows` list, handles compete like
 processes) is the in-process double, with `unique=` as the UNIQUE key.
+
+**An `id` names one row for good.** Never give it to another row, not even once the first is gone. A
+removal whose answer was lost on the way is asked again, and it would take the new row with it: a job
+that nobody ran, gone without a word to any hook. A sequence or a UUID will do; the highest `id` in the
+table plus one will not.
 
 The **deadline's value** is the host's too: the kernel cannot know what a job weighs. It is a finite
 number of seconds, zero or more, of any numeric type (a `Decimal` out of a database will do); there is

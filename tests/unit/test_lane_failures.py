@@ -499,7 +499,7 @@ def test_each_row_has_a_count_of_its_own():
 
 @pytest.mark.parametrize("before", ["it ran", "it was dropped", "somebody else led"])
 def test_a_job_under_an_id_used_BEFORE_does_not_inherit_its_failures(before):
-    """A queue may give an id again once its row is gone (the double does). The new job's first
+    """The double gives an id again once its row is gone, and so may a queue that should not. The new job's first
     failure is its first, whatever became of the old one: it ran in the end, it was dropped, or
     another process took it while this one did not lead."""
     async def main():

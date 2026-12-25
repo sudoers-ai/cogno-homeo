@@ -105,9 +105,13 @@ class JobQueue(Protocol):
     A row is a ``Mapping`` that carries the queue's own ``id`` (and a ``kind`` when
     kinds are filtered). ``peek`` returns the OLDEST row whose kind is in ``kinds``
     (any kind when ``None``) without taking it; ``remove`` drops it once it ran, and
-    removing a row that is already gone is a no-op. The lane tells rows apart by ``id``, so
-    an id had better name one row for good: given to another while a lane waits to try the
-    first again, it carries the failures of the first over to it.
+    removing a row that is already gone is a no-op.
+
+    An ``id`` must name ONE row for good, never another one later (a sequence or a UUID does).
+    A removal that failed is asked again, and it may have failed after the row was gone: under
+    an id that was given again, the second one takes a job that nobody ran, in silence. The
+    lane also counts failures by ``id``.
+
     Pushing is the producers' business and not part of this port."""
 
     async def peek(
@@ -714,10 +718,13 @@ class InMemoryLaneQueue:
     (over a :class:`Lease`) and a :class:`Heartbeat` in one object. Handles built over
     one ``lease`` and one ``rows`` list compete for the lane like processes do.
 
-    ``push(**fields)`` appends a row under the next ``id``. When ``unique`` names
-    fields, a push whose values for them match a WAITING row is refused (``False``) —
-    the idempotency a durable queue gets from a UNIQUE constraint, so a push that
-    races itself is one job; once that row is removed the same values are a new job.
+    ``push(**fields)`` appends a row under the next ``id``, one more than
+    the highest in ``rows``. That gives an id again once its row is gone, which is harmless
+    in here, where no removal fails halfway; a durable queue must not (see
+    :class:`JobQueue`). When ``unique`` names fields, a push whose values for them match a
+    WAITING row is refused (``False``) — the idempotency a durable queue gets from a UNIQUE
+    constraint, so a push that races itself is one job; once that row is removed the same
+    values are a new job.
     ``status()`` is ``{leader, beat_age_s, running, queued}`` by ``clock``."""
 
     def __init__(

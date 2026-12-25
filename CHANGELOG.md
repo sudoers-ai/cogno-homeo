@@ -19,20 +19,34 @@
 - **`LeaderLane.run` survives an outage.** An exception from the lock, the queue, `kinds`,
   `deadline` or `parse` used to end it at once. It now releases the lock and tries again after
   `lead_retry_s`. At the fifth failure in a row (`max_failures`) the first three end it with their
-  own exception; the last two cost the row, as below. A supervisor that restarts the lane hears
-  later; one that wants to hear at once raises from the new `on_retry`. A removal that failed is
-  asked again, so `JobQueue.remove` must accept a row that is already gone.
+  own exception, and `parse` costs the row, as below. A failure of `deadline` still ends it at the
+  first, with the row in the queue, unless the caller sets the new `max_deadline_failures`. A
+  supervisor that restarts the lane hears later; one that wants to hear at once raises from the new
+  `on_retry`. A removal that failed is asked again, so `JobQueue.remove` must accept a row that is
+  already gone.
+- **`LeaderLane`: `deadline` must answer a finite number of seconds, zero or more.** `None` and an
+  infinity used to mean no deadline, and a negative number or a bool passed for one. Each is now a
+  `deadline` that failed, like NaN and text.
+- **`LeaderLane`: the ports and the async callbacks run in tasks of their own**, not in the lane's.
+  An adapter must not tie anything to the current task. One whose call ends cancelled when nobody
+  stopped the lane has failed; where that ends `run`, it is the cause of a `RuntimeError`.
 - **`LeaderLane`: a stop may take up to `grace_s` (5 s) longer**, the time given to the running job
   to unwind.
 
 ### Fixed
 
-- **`LeaderLane`: a row that can never start no longer blocks the queue.** One on which `parse` or
-  `deadline` raised stayed the oldest at every pass, so nothing behind it ran. At its fifth failure
-  in a row it is removed and reported to `on_error` as the new `JobNotStarted` (`reason` is
-  `parse_failed` or `deadline_failed`, the original exception is `__cause__`; when `parse` failed the
-  hook gets the raw row instead of a job). Until then the row stays: an outage is not a bad row. An
-  outage of something only `deadline` reads that outlasts all five tries does cost the row in front.
+- **`LeaderLane`: a row that `parse` can never read no longer blocks the queue.** It stayed the
+  oldest at every pass, so nothing behind it ran. At its fifth failure in a row it is removed, logged
+  as a WARNING (`event=lane_job_dropped`: the error's class, the count and a digest of the row's `id`)
+  and reported to `on_error` as the new `JobNotStarted`, with the raw row instead of a job and the
+  original exception as `__cause__`. Until then the row stays: an outage is not a bad row. A row whose
+  `deadline` always fails is not dropped, and does block the queue; the host guide has the way out.
+- **`LeaderLane`: a stop is never lost.** One that arrived while the lane cleared up after an overrun
+  was replaced by whatever the release of the lock or `on_timeout` raised, and one that a port hid (it
+  answered the cancellation with an error of its own, or carried on) was not heard. Now no job starts
+  after a stop and `run` ends cancelled, whatever fails on the way out.
+- **`LeaderLane`: a deadline that is not a `float` no longer costs the job.** A `Decimal` broke the wait
+  for a job already running: its row was removed and no hook was told.
 - **`LeaderLane`: an overrun job's row is removed before the lock is released**, not after, so the
   next leader cannot start the same job beside one that may still be alive. A queue that hangs holds
   the lock for `grace_s` at most.
@@ -61,7 +75,7 @@
   the breaker that timeout: the default becomes at least twice as long, and a `trial_timeout_s` that
   does not exceed it is refused. `BreakerState` keeps its three fields; in half-open `opened_at` is
   when the trial started, or `None` when nobody is trying.
-- `LeaderLane(on_retry=..., max_failures=5, grace_s=5.0)`.
+- `LeaderLane(on_retry=..., max_failures=5, max_deadline_failures=None, grace_s=5.0)`.
 - `JobNotStarted`, exported at the top level.
 
 ## Unreleased — a liveness notebook for background loops moves here from the reference host (2026-12-10)

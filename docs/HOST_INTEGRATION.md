@@ -326,6 +326,10 @@ lock, each for as long as it takes. Give the ports timeouts of their own, and wh
 more time than their sum. A second cancellation does not wait for what is running. One that cuts the
 release of the lock has the lane ask for that release once more.
 
+The exception is the removal of an overrun job's row: a stop never cancels it. If the queue hangs there,
+`run()` may end and leave that call pending in a task of its own, until the queue answers or the event
+loop closes. A timeout in `remove` ends it.
+
 When the event loop itself shuts down it cancels every task, the lane's and the job's, so `work` may
 see two cancellations: do first what the second one must not cut short.
 

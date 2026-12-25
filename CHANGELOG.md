@@ -28,8 +28,11 @@
   infinity used to mean no deadline, and a negative number or a bool passed for one. Each is now a
   `deadline` that failed, like NaN and text.
 - **`LeaderLane`: the ports and the async callbacks run in tasks of their own**, not in the lane's.
-  An adapter must not tie anything to the current task. One whose call ends cancelled when nobody
+  An adapter must not tie anything to the current task, and a context variable that `deadline` sets no
+  longer reaches `work`: put what `work` needs in the job. A port or callback whose call ends cancelled when nobody
   stopped the lane has failed; where that ends `run`, it is the cause of a `RuntimeError`.
+- **`JobQueue`: an `id` must name one row for good.** A removal whose answer was lost is asked again, and
+  would take a newer row under the same `id` with it. A sequence or a UUID will do.
 - **`LeaderLane`: a stop may take up to `grace_s` (5 s) longer**, the time given to the running job
   to unwind.
 
@@ -44,7 +47,8 @@
 - **`LeaderLane`: a stop is never lost.** One that arrived while the lane cleared up after an overrun
   was replaced by whatever the release of the lock or `on_timeout` raised, and one that a port hid (it
   answered the cancellation with an error of its own, or carried on) was not heard. Now no job starts
-  after a stop and `run` ends cancelled, whatever fails on the way out.
+  after a stop and `run` ends cancelled, whatever fails on the way out. A stop that cuts the last release
+  of the lock has it asked once more, so a lane that ended does not go on holding it.
 - **`LeaderLane`: a deadline that is not a `float` no longer costs the job.** A `Decimal` broke the wait
   for a job already running: its row was removed and no hook was told.
 - **`LeaderLane`: an overrun job's row is removed before the lock is released**, not after, so the
@@ -58,7 +62,9 @@
 - **`LeaderLane`: a finished job whose row could not be removed is not run again** by a lane that
   keeps the lock; only the removal is retried.
 - **`LeaderLane`: what an abandoned task raises later is not logged by asyncio**, whose line carries
-  the exception's text. A `label` that raises goes to `on_beat_error` and the beats go on.
+  the exception's text.
+- **`LeaderLane`: a running job's beats no longer end in silence** when `label` or `on_beat_error` raises.
+  What `label` raises goes to `on_beat_error`; what that hook raises during a job is dropped.
 - **`CircuitBreaker`: half-open lets exactly one trial through at a time.** Every caller used to
   pass. The others are now refused until the trial reports; a success closes, a failure reopens for
   a whole new cooldown. A trial that is cancelled, or whose caller's own code raises, hands its place

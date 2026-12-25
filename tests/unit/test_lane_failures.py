@@ -535,6 +535,30 @@ def test_a_job_under_an_id_used_BEFORE_does_not_inherit_its_failures(before):
     run_virtual(main())
 
 
+def test_the_failures_of_a_row_that_SOMEBODY_ELSE_removed_do_not_count_for_the_next():
+    async def main():
+        q = Store()
+        for name in ("bad", "hiccup"):
+            await q.push(name=name)
+        told, failed = Told(q), []
+
+        def parse(row):
+            if row["name"] == "bad" or "hiccup" not in failed:
+                failed.append(row["name"])
+                raise ValueError(QUOTED)
+            return dict(row)
+
+        task = asyncio.ensure_future(_lane(q, told, parse=parse).run(lead_retry_s=30.0))
+        await _until(lambda: len(failed) == 4)
+        await q.remove(1)                            # while the lane waits, between two tries
+        await _until(lambda: task.done() or not q._rows)
+        await _stopped(task)
+        assert failed == ["bad"] * 4 + ["hiccup"] and told.of("error") == [], "dropped at its first"
+        assert told.of("result") == [("result", "hiccup", "done", [])]
+
+    run_virtual(main())
+
+
 def test_while_one_process_waits_ANOTHER_takes_the_lane_and_the_row():
     async def main():
         lease, rows = Lease(), []
@@ -906,6 +930,30 @@ def test_a_lane_drained_by_HAND_raises_what_broke_and_never_drops_the_row():
     run_virtual(main())
 
 
+@pytest.mark.parametrize("where", ["parse", "deadline", "peek"])
+def test_a_lane_drained_by_HAND_does_not_end_cancelled_when_nobody_stopped_it(where):
+    async def main():
+        def cancelled(step):
+            if step == where:
+                raise asyncio.CancelledError
+            return False
+
+        q = Store(breaks=cancelled)
+        await q.push(name="j")
+
+        async def deadline(_job):
+            cancelled("deadline")
+
+        def parse(_row):
+            cancelled("parse")
+
+        with pytest.raises(RuntimeError) as raised:
+            await _lane(q, Told(q), parse=parse, deadline=deadline).drain_one()
+        assert isinstance(raised.value.__cause__, asyncio.CancelledError) and q.names == ["j"]
+
+    run_virtual(main())
+
+
 # ── a stop ───────────────────────────────────────────────────────────────────────────
 
 
@@ -1016,7 +1064,7 @@ def test_a_stop_AFTER_the_job_ended_still_tells_the_host_once(when):
         await asyncio.sleep(5.0)
         await _stopped(task)
         assert len(told.of("result")) == 1 and q._lease.holder is None
-        assert q.names == ([] if when == "told twice" else ["j"])
+        assert q.names == ([] if when == "told twice" else ["j"]), "it is there to run again"
 
     run_virtual(main())
 
@@ -1248,6 +1296,56 @@ def test_the_lock_goes_whatever_the_LAST_hook_raises(error):
         assert ("remove", 1) in q.log and heard == [] and q.held
         await _stopped(task)
         assert heard == ["j"] and q._lease.holder is None, "a lane that ended still leads"
+
+    run_virtual(main())
+
+
+@pytest.mark.parametrize("twice", [False, True], ids=["one stop", "two stops"])
+@pytest.mark.parametrize("where", ["lead", "peek", "remove", "beat", "housekeeping", "on_timeout"])
+def test_a_stop_CANCELS_the_call_at_work_and_waits_for_it_beyond_the_grace(where, twice):
+    """A call that would take a quarter of an hour, and seven seconds to unwind: the lock goes
+    after it, and ``grace_s`` (five) is not for it. A second stop does not wait."""
+    async def main():
+        ends = []
+
+        async def hangs(step):
+            if step == where and not ends:
+                try:
+                    await asyncio.sleep(900.0)
+                    ends.append("it was let run")
+                except asyncio.CancelledError:
+                    ends.append("cancelled")
+                    await asyncio.sleep(7.0)
+                    ends.append("unwound")
+                    raise
+
+        class Hanging(Store):
+            async def _call(self, step, what=None):
+                await super()._call(step, what)
+                await hangs(step)
+
+            async def release(self):
+                ends.append("release")
+                await super().release()
+
+        q = Hanging()
+        await q.push(name="j")
+
+        async def on_timeout(_job, _deadline_s):
+            await hangs("on_timeout")
+
+        async def housekeeping():
+            await hangs("housekeeping")
+
+        lane = _lane(q, Told(q), work=_forever if where == "on_timeout" else _finish,
+                     deadline=_seconds(2.0), on_timeout=on_timeout, housekeeping=housekeeping)
+        task = asyncio.ensure_future(lane.run(housekeeping_s=0.0))
+        await asyncio.sleep(10.0)
+        if twice:
+            asyncio.get_running_loop().call_later(1.0, task.cancel)
+        assert await _stopped(task) == (1.0 if twice else 7.0)
+        wanted = ["cancelled", "release"] if twice else ["cancelled", "unwound", "release"]
+        assert ends[:len(wanted)] == wanted and q._lease.holder is None
 
     run_virtual(main())
 

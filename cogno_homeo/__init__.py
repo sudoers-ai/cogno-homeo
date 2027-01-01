@@ -16,6 +16,10 @@ queue and the heartbeat, whose durable adapters are the host's.
 process-local notebook (``BEATS``) that records when each loop last worked and
 tells `ok` from `failing`, `silent`, `died` or `insufficient` — the fact a naive
 health check cannot state.
+
+``cogno_homeo.vocabulary`` is the other half of the package: the words several libraries
+read and none of them owns (months, numbers in words, titles, courtesies). Nothing here
+loads it — import the module you need.
 """
 
 from importlib.metadata import PackageNotFoundError

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — the common vocabulary: words that several libraries read and none of them owns
+
+### Added
+
+- **`cogno_homeo.vocabulary`**, a subpackage of small tables and functions over the standard library alone.
+  `import cogno_homeo` does not load it, and nothing that existed changes.
+  - `text.fold`, `language.language_family`, `switches.{ON, OFF, read_switch}`, `figures.{finite, is_finite}`
+    and `failures.http_status`. None of them raises, whatever it is given.
+  - `dates`: `WEEKDAY_NAMES`, `MONTH_NAMES`, `WEEKDAYS`, `MONTHS`, `MONTHS_AFTER_DE` and `WEEKDAY_CODES`.
+  - `counting.NUMBER_WORDS`: 0 to 59 in Portuguese, English and Spanish.
+  - `names`: the groups of particles and articles, and `TITLES`, with what each title says and its gender.
+  - `courtesy`: the groups of greetings, times of day, thanks, goodbyes, agreement and praise.
+- A reader takes groups and adds its own words, `GROUP_A | GROUP_B | frozenset({...})`; the host guide, §7,
+  says how. There is no list per subject, because two readers seldom want the same words.
+
 ## Unreleased — an outage loses no job, a stop leaves none running, and asking the breaker is free
 
 ### Changed for a caller

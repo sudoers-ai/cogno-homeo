@@ -4,6 +4,8 @@
 
 **Autonomic resilience kernel for the [Cogno](https://github.com/sudoers-ai/cogno-anima) cognitive pipeline** — circuit breaker, retry/backoff, and a metrics seam behind a signature-agnostic fallback executor.
 
+**And its common vocabulary**: the words that several of the libraries read and none of them owns.
+
 Named for *homeostasis* — the body's self-regulation that keeps it stable under stress. Where [`cogno-anima`](https://github.com/sudoers-ai/cogno-anima) is the *mind* and [`cogno-synapse`](https://github.com/sudoers-ai/cogno-synapse) is the *nerve* that carries the signal to the models, `cogno-homeo` is the **autonomic layer** that keeps those calls alive when providers fail.
 
 > Status: **alpha** — pure-code kernel + unit suite in place.
@@ -19,6 +21,8 @@ cogno-vox ─────┘
 ```
 
 The specialized edge depends on the generic kernel — never the other way around.
+
+**Why the vocabulary lives here too.** The names of the months, the numbers in words, what is written before a person's name, whether `"off"` is a no: every library that reads a sentence needs some of them, and a list written in each one drifts away from the others until two readers of one message disagree about it. Such words need a home that every library can stand on without taking anything else in. This one already is: it depends on nothing, does no I/O, and is underneath the model transport and the voice. The two halves do not touch: `import cogno_homeo` loads the kernel and not a word of the vocabulary.
 
 ## The pieces
 
@@ -92,6 +96,24 @@ to an outage. Only a row that `parse` cannot read five times in a row is dropped
 reported. The durable adapter (a table, a session advisory lock, a beat
 row) is the host's, like the breaker's shared `StateStore`; `InMemoryLaneQueue` + `Lease` are
 the in-process double. See [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md) §6.
+
+## `cogno_homeo.vocabulary` — words that belong to nobody
+
+Small modules of plain data, for Portuguese, English and Spanish, and a few functions that never raise:
+
+| Module | What it holds |
+| --- | --- |
+| `text` | `fold(value)`: no accents, no case. Two spellings of a word compare equal |
+| `language` | `language_family(code)`: `pt` of `pt-BR`, `pt_BR` and ` PT ` |
+| `switches` | `ON`, `OFF`, `read_switch(value, default)` |
+| `figures` | `finite(value)`, `is_finite(value)`: a bool, a text, NaN and an infinity are not numbers |
+| `failures` | `http_status(error)`: the status of the answer behind an exception, never its text |
+| `dates` | the weekdays and the months, as they are written and as they are read; `WEEKDAY_CODES` |
+| `counting` | `NUMBER_WORDS`: 0 to 59 in words, by language, in both genders and both spellings |
+| `names` | the groups of particles and articles around a name, and `TITLES`, with what each one says |
+| `courtesy` | the groups of greetings, times of day, thanks, goodbyes, agreement and praise |
+
+There is no single list of courtesies or of particles, on purpose: two readers seldom want the same words. What is shared is the small group, and a reader is written as the groups it takes and its own words. See [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md) §7.
 
 ## Install
 

@@ -368,3 +368,63 @@ no job without one, so `None`, NaN, an infinity, a negative number, a bool or te
 failed, and the job is not started on it. Keep it under whatever sweep declares a job's work
 abandoned, or the sweep will end a job that is still running.
 
+---
+
+## 7. The common vocabulary (`cogno_homeo.vocabulary`)
+
+Words and small functions that know nothing about your domain. `import cogno_homeo` does not load them:
+import the module you need.
+
+**How a reader is written.** A reader is a set of words that answers ONE question («is this only a
+greeting?»). It takes the shared groups it wants WHOLE and adds the words that are only its own:
+
+```python
+from cogno_homeo.vocabulary.courtesy import GOOD_PT, GREETING_PT, TIME_OF_DAY_PT
+from cogno_homeo.vocabulary.text import fold
+
+#: GROUP_A | GROUP_B | frozenset({...own words...})
+ONLY_A_GREETING = GREETING_PT | GOOD_PT | TIME_OF_DAY_PT | frozenset({"tudo", "bem"})
+
+def is_only_a_greeting(message: str) -> bool:
+    words = fold(message).replace(",", " ").split()
+    return bool(words) and all(word in ONLY_A_GREETING for word in words)
+```
+
+- **A group has a name and one language.** Take only the languages you read: `de` is a particle in two of
+  them, and `once` is eleven in Spanish and nothing in English.
+- **A group is taken whole or not at all.** If your reader must not have one of its words, the word that it
+  does want is its own word. Do not subtract: a word that joins the group later would come in unseen.
+- **Your own words stay with you.** A word enters a group here only when at least two readers want all of
+  that group. The words of your product, your company and your subject never do.
+- **Fold what you compare.** Every word is folded already, except the names in `dates` that are written to
+  be shown. A key you have already stored keeps the fold it was stored with.
+
+**The tables that are not groups** are looked up:
+
+```python
+from cogno_homeo.vocabulary.counting import NUMBER_WORDS
+from cogno_homeo.vocabulary.dates import MONTH_NAMES, MONTHS
+from cogno_homeo.vocabulary.names import TITLES
+
+MONTHS.get(fold("Março"))                  # 3, whichever of the three languages it is in
+{fold(name) for name in MONTH_NAMES["pt"]} # the months of ONE language, as a group
+NUMBER_WORDS["pt"].get("vinte e uma")      # 21
+{word for word, number in NUMBER_WORDS["en"].items() if 1 <= number <= 12}   # the hours of a clock
+TITLES.get("profa")                        # ("professor", "f")
+```
+
+`MONTHS_AFTER_DE` holds the short months that are everyday words («out», «set»): look there only after «de»,
+or when the whole text is the month.
+
+**The functions never raise and choose nothing for you.** `language_family` has no list of languages and no
+default. `read_switch(value, default)` asks for the default, and gives it back for whatever is no word of
+`ON` or `OFF` and no bool, the numbers `1` and `0` included. `finite` answers `None`, which is not zero.
+`http_status` reads attributes and never the text of an error, which may quote a credential.
+
+| Concern | Owner |
+| --- | --- |
+| The words of a group, the numbers and the dates in words | **vocabulary** |
+| Which groups a reader takes, and its own words | **you** |
+| Whether a word means that in this sentence | **you** |
+| The languages you speak, and the one you fall back to | **you** |
+| A yes that lets something happen (`AGREEMENT_PT` is «I heard», and never that) | **you** |

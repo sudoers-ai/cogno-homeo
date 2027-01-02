@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 — 2027-01-01 — the first version with the common vocabulary
+
+Gives a number to the «Unreleased» entries below, merged since 0.1.2, so that a package that reads
+`cogno_homeo.vocabulary` can ask for it: `cogno-homeo>=0.1.3,<0.2`. No change of its own. It is installed from
+git, and is not on PyPI yet.
+
 ## Unreleased — the common vocabulary: words that several libraries read and none of them owns
 
 ### Added

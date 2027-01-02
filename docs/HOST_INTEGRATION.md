@@ -374,6 +374,7 @@ abandoned, or the sweep will end a job that is still running.
 
 Words and small functions that know nothing about your domain. `import cogno_homeo` does not load them:
 import the module you need.
+They came with 0.1.3, so a package that reads them asks for `cogno-homeo>=0.1.3,<0.2`.
 
 **How a reader is written.** A reader is a set of words that answers ONE question («is this only a
 greeting?»). It takes the shared groups it wants WHOLE and adds the words that are only its own:
